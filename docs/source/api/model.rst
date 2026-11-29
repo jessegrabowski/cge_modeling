@@ -19,6 +19,8 @@ Model components
     Variable
     Parameter
     Equation
+    Deterministic
+    compute_deterministics
 
 Compile cache
 -------------

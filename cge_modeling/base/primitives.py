@@ -276,3 +276,8 @@ class Variable(ModelObject):
 @dataclass(order=True, frozen=False, repr=False)
 class Parameter(ModelObject):
     pass
+
+
+@dataclass(order=True, frozen=False, repr=False)
+class Deterministic(ModelObject):
+    pass
