@@ -1,7 +1,10 @@
+import sys
+
 import numpy as np
 import pytensor
 import pytensor.tensor as pt
 import pytest
+import scipy.sparse as sp
 
 from cge_modeling.base.utilities import variable_dict_to_flat_array
 from cge_modeling.compile.sparse import (
@@ -11,7 +14,9 @@ from cge_modeling.compile.sparse import (
     compile_sparse_path_tangent,
     compile_sparse_system_and_jacobian,
     compressed_jacobian,
+    sparse_linear_solver,
 )
+from cge_modeling.solvers.sparse_root import NewtonDirection
 from tests.utilities.models import (
     build_model_1,
     build_model_2,
@@ -107,6 +112,7 @@ def test_reverse_mode_system_and_path_tangent_match_the_dense_ones_for_matrix_an
         [a, b],
         compressed=compressed,
         layout=layout,
+        linear_solver=sparse_linear_solver("superlu"),
     )(x, theta, theta_step)
     dense_jacobian, parameter_jacobian = pytensor.function(
         [x_flat, theta_flat], pt.jacobian(dense_system, [x_flat, theta_flat])
@@ -185,6 +191,91 @@ def test_sparse_matrices_reject_the_scan_path():
             use_scan_path=True,
             use_sparse_matrices=True,
         )
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"use_sparse_matrices": True, "sparse_solver": "pardiso"}, "Unknown sparse_solver"),
+        ({"use_sparse_matrices": False, "sparse_solver": "pardiso"}, "Unknown sparse_solver"),
+        ({"use_sparse_matrices": False, "sparse_solver": "umfpack"}, "use_sparse_matrices=True"),
+    ],
+    ids=["unknown_solver", "unknown_solver_with_dense_matrices", "umfpack_with_dense_matrices"],
+)
+def test_compile_rejects_an_invalid_sparse_solver(options, message):
+    with pytest.raises(ValueError, match=message):
+        build_model_1().compile(functions_to_compile=["root", "path"], **options)
+
+
+def test_umfpack_without_scikit_umfpack_names_the_install(monkeypatch):
+    monkeypatch.setitem(sys.modules, "scikits.umfpack", None)
+
+    with pytest.raises(ImportError, match="conda install -c conda-forge scikit-umfpack"):
+        build_model_1().compile(
+            functions_to_compile=["root", "path"], use_sparse_matrices=True, sparse_solver="umfpack"
+        )
+
+
+def test_umfpack_solve_of_a_singular_jacobian_falls_back_to_the_gradient():
+    pytest.importorskip("scikits.umfpack")
+    jac = sp.csc_matrix([[1.0, 2.0], [2.0, 4.0]])
+    res = np.array([1.0, 2.0])
+
+    proposal = NewtonDirection(linear_solver=sparse_linear_solver("umfpack")).compute(
+        np.zeros(2), res, jac
+    )
+
+    assert proposal.kind == "gradient_fallback"
+    np.testing.assert_allclose(proposal.direction, -(jac.T @ res))
+
+
+def test_umfpack_solve_matches_a_dense_solve():
+    pytest.importorskip("scikits.umfpack")
+    rng = np.random.default_rng(0)
+    matrix = (
+        sp.random(30, 30, density=0.1, random_state=rng, format="csc")
+        + sp.eye(30, format="csc") * 5
+    )
+    rhs = rng.normal(size=30)
+
+    solution = sparse_linear_solver("umfpack")(matrix.tocsc(), rhs)
+
+    np.testing.assert_allclose(solution, np.linalg.solve(matrix.toarray(), rhs))
+
+
+def test_umfpack_solves_every_linear_system_of_the_root_and_the_path(monkeypatch):
+    umfpack = pytest.importorskip("scikits.umfpack")
+    umfpack_spsolve = umfpack.spsolve
+    calls = []
+
+    def counting_spsolve(matrix, rhs):
+        calls.append(matrix.shape)
+        return umfpack_spsolve(matrix, rhs)
+
+    monkeypatch.setattr(umfpack, "spsolve", counting_spsolve)
+    model = build_model_1().compile(
+        functions_to_compile=["root", "path"],
+        step_method="rk4",
+        use_sparse_matrices=True,
+        sparse_solver="umfpack",
+    )
+    initial_state = calibrate_model_1(**model_1_data)
+
+    root_result = model.simulate(
+        initial_state, final_delta_pct={"L_s": 1.2}, use_path_approximation=False, progressbar=False
+    )
+    root_calls = len(calls)
+    model.simulate(
+        initial_state,
+        final_delta_pct={"L_s": 1.2},
+        n_path_steps=10,
+        use_optimizer=False,
+        progressbar=False,
+    )
+
+    assert root_result["optim_res"].success
+    assert root_calls == root_result["optim_res"].nit
+    assert len(calls) - root_calls == 4 * 10
 
 
 @pytest.mark.parametrize("method", ["lm", "hybr"])

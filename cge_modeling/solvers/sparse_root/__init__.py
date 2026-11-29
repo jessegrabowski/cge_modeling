@@ -20,7 +20,7 @@ from cge_modeling.solvers.sparse_root.line_search import (
     newton_armijo,
     newton_nonmonotone,
 )
-from cge_modeling.solvers.sparse_root.sparse_root import sparse_root
+from cge_modeling.solvers.sparse_root.sparse_root import default_root_solver, sparse_root
 
 __all__ = [
     "ArmijoBacktracking",
@@ -33,6 +33,7 @@ __all__ = [
     "NonmonotoneBacktracking",
     "SparseDogleg",
     "chord",
+    "default_root_solver",
     "inexact_newton_krylov",
     "newton_armijo",
     "newton_nonmonotone",

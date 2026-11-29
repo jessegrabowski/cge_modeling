@@ -1,3 +1,5 @@
+import warnings
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, cast
@@ -9,14 +11,53 @@ import scipy.sparse as sp
 from numba import njit
 from pytensor.compile.mode import Mode
 from pytensor.graph.replace import vectorize_graph
-from scipy.sparse.linalg import spsolve
 
+from cge_modeling.compile.constants import SparseSolver
 from cge_modeling.compile.pytensor_tools import (
     compile_with_packed_inputs,
     pullback_vector,
     pushforward,
 )
+from cge_modeling.solvers.sparse_root.direction import LinearSolver, superlu_solve
 from cge_modeling.sparsity import jacobian_sparsity_vjp
+
+
+def sparse_linear_solver(sparse_solver: SparseSolver) -> LinearSolver:
+    """
+    Return a function that solves a sparse linear system with SuperLU or UMFPACK.
+
+    SuperLU ships with SciPy. UMFPACK needs the optional ``scikit-umfpack`` package.
+
+    Parameters
+    ----------
+    sparse_solver : {"superlu", "umfpack"}
+        The direct solver to use.
+
+    Returns
+    -------
+    solve : callable
+        ``solve(A, b) -> x`` for a square CSC matrix ``A``. The UMFPACK solve raises ``UmfpackWarning`` on a singular
+        matrix.
+    """
+    if sparse_solver == "superlu":
+        return superlu_solve
+    if sparse_solver == "umfpack":
+        try:
+            import scikits.umfpack as umfpack
+        except ImportError:
+            raise ImportError(
+                "sparse_solver='umfpack' needs the scikit-umfpack package. Install it with "
+                "`conda install -c conda-forge scikit-umfpack`, or use sparse_solver='superlu'."
+            ) from None
+
+        def umfpack_solve(matrix: sp.spmatrix, rhs: np.ndarray) -> np.ndarray:
+            # UMFPACK returns finite zeros for a singular matrix and only warns, which callers would take as a step.
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", category=umfpack.UmfpackWarning)
+                return umfpack.spsolve(matrix, rhs)
+
+        return umfpack_solve
+    raise ValueError(f"Unknown sparse_solver {sparse_solver!r}. Use 'superlu' or 'umfpack'.")
 
 
 def color_jacobian_columns(pattern: np.ndarray) -> np.ndarray:
@@ -319,6 +360,7 @@ def compile_sparse_path_tangent(
     parameters: list[pt.TensorVariable],
     compressed: pt.TensorVariable,
     layout: SparseJacobianLayout,
+    linear_solver: LinearSolver,
     mode: str | Mode | None = None,
 ) -> Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]:
     r"""
@@ -339,6 +381,8 @@ def compile_sparse_path_tangent(
         Compressed Jacobian from :func:`compressed_jacobian`.
     layout : SparseJacobianLayout
         Layout of ``compressed`` from :func:`compressed_jacobian`.
+    linear_solver : callable
+        Sparse direct solver called as ``linear_solver(A, b)``, such as one from :func:`sparse_linear_solver`.
     mode : str or Mode, optional
         PyTensor compile mode.
 
@@ -362,6 +406,8 @@ def compile_sparse_path_tangent(
 
     def sparse_path_tangent(x: np.ndarray, theta: np.ndarray, theta_step: np.ndarray) -> np.ndarray:
         b_times_step, compressed_values = f_linearization(x, theta, theta_step)
-        return spsolve(layout.assemble(np.asarray(compressed_values)), -np.asarray(b_times_step))
+        return linear_solver(
+            layout.assemble(np.asarray(compressed_values)), -np.asarray(b_times_step)
+        )
 
     return sparse_path_tangent

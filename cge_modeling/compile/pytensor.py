@@ -11,7 +11,7 @@ from pytensor.compile import Function
 from pytensor.graph import rewrite_graph
 
 from cge_modeling import CGEModel
-from cge_modeling.compile.constants import CompiledFunctions, StepMethod
+from cge_modeling.compile.constants import CompiledFunctions, SparseSolver, StepMethod
 from cge_modeling.compile.path import (
     STEP_FUNCTIONS,
     follow_path_with_python_loop,
@@ -28,6 +28,7 @@ from cge_modeling.compile.sparse import (
     compile_sparse_path_tangent,
     compile_sparse_system_and_jacobian,
     compressed_jacobian,
+    sparse_linear_solver,
 )
 
 _log = logging.getLogger(__name__)
@@ -187,6 +188,7 @@ def compile_pytensor_cge_functions(
     functions_to_compile: Sequence[CompiledFunctions],
     step_method: StepMethod,
     vectorize_jacobian: bool,
+    sparse_solver: SparseSolver,
     mode: str | None = None,
     use_scan_path: bool = False,
     use_sparse_matrices: bool = False,
@@ -194,6 +196,11 @@ def compile_pytensor_cge_functions(
     if step_method not in STEP_FUNCTIONS:
         raise ValueError(
             f"Unknown step_method {step_method!r}. Use one of {sorted(STEP_FUNCTIONS)}."
+        )
+    linear_solver = sparse_linear_solver(sparse_solver)
+    if sparse_solver != "superlu" and not use_sparse_matrices:
+        raise ValueError(
+            f"sparse_solver={sparse_solver!r} only applies to sparse Jacobians; set use_sparse_matrices=True."
         )
     if use_sparse_matrices and use_scan_path and "path" in functions_to_compile:
         raise ValueError(
@@ -253,7 +260,13 @@ def compile_pytensor_cge_functions(
     elif "path" in functions_to_compile:
         if use_sparse_matrices:
             f_tangent = compile_sparse_path_tangent(
-                system, variables, parameters, compressed=compressed, layout=layout, mode=mode
+                system,
+                variables,
+                parameters,
+                compressed=compressed,
+                layout=layout,
+                linear_solver=linear_solver,
+                mode=mode,
             )
         else:
             *tangent_inputs, x_step = path_tangent(
