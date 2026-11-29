@@ -339,6 +339,53 @@ def test_plot_lines_passes_figure_keywords_to_the_figure(cge_model):
 
 
 @pytest.mark.usefixtures("auto_close_all_figures")
+def test_plot_bar_draws_into_the_given_axis(cge_model):
+    model, _, idata = cge_model
+    fig, (left, right) = plt.subplots(1, 2)
+
+    returned = plot_bar(idata, model, var_names=["Y"], ax=left)
+
+    assert returned is fig
+    assert left.get_title() == "Y"
+    assert len(left.patches) == len(model.coords["i"])
+    assert not right.has_data()
+
+
+@pytest.mark.usefixtures("auto_close_all_figures")
+def test_plot_lines_draws_one_variable_into_each_given_axis(cge_model):
+    model, _, idata = cge_model
+    fig, axes = plt.subplots(2, 1)
+
+    plot_lines(idata, model, var_names=["Y", "C"], ax=axes)
+
+    assert [axis.get_title() for axis in axes] == ["Y", "C"]
+    assert len(fig.axes) == 2
+
+
+@pytest.mark.usefixtures("auto_close_all_figures")
+def test_plot_areas_draws_into_the_given_axes(cge_model):
+    model, initial_calib_data, idata = cge_model
+    _, axes = plt.subplots(1, 2)
+
+    plot_areas(idata, initial_calib_data, model, var_names=["Y"], shock_name="Tax", ax=axes)
+
+    assert [axis.get_title() for axis in axes] == ["Pre-Tax", "Post-Tax"]
+
+
+@pytest.mark.usefixtures("auto_close_all_figures")
+@pytest.mark.parametrize(
+    "n_axes, figure_kwargs, message",
+    [(1, {}, "Got 1 axes for 2 panels"), (2, {"figsize": (4, 3)}, "cannot be combined with ax")],
+)
+def test_plot_bar_rejects_axes_that_do_not_fit(cge_model, n_axes, figure_kwargs, message):
+    model, _, idata = cge_model
+    _, axes = plt.subplots(1, n_axes, squeeze=False)
+
+    with pytest.raises(ValueError, match=message):
+        plot_bar(idata, model, var_names=["Y", "C"], ax=axes, **figure_kwargs)
+
+
+@pytest.mark.usefixtures("auto_close_all_figures")
 @pytest.mark.parametrize("plot_path", [True, False])
 def test_plot_lines_titles_panels_from_rename_dict(cge_model, plot_path):
     model, _, idata = cge_model
@@ -348,3 +395,14 @@ def test_plot_lines_titles_panels_from_rename_dict(cge_model, plot_path):
     )
 
     assert [axis.get_title() for axis in fig.axes] == ["Output", "C"]
+
+
+@pytest.mark.usefixtures("auto_close_all_figures")
+def test_plot_bar_draws_variables_together_into_the_given_axis(cge_model):
+    model, _, idata = cge_model
+    fig, axis = plt.subplots()
+
+    returned = plot_bar(idata, model, var_names=["r", "w", "income"], plot_together=True, ax=axis)
+
+    assert returned is fig
+    assert [label.get_text() for label in axis.get_xticklabels()] == ["r", "w", "income"]

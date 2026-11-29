@@ -1,5 +1,6 @@
+from collections.abc import Sequence
 from functools import partial
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -8,6 +9,7 @@ import xarray as xr
 
 from matplotlib.axes import Axes
 from matplotlib.colors import Colormap
+from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec
 from matplotlib.ticker import PercentFormatter
 
@@ -57,6 +59,27 @@ def prepare_gridspec_figure(
     return gs, plot_locs
 
 
+def _panel_axes(
+    ax: Axes | Sequence[Axes] | None, n_panels: int, n_cols: int, figure_kwargs: dict[str, Any]
+) -> tuple[Figure, list[Axes]]:
+    """
+    Return the figure and one axis per panel, drawing a new grid of ``n_panels`` when ``ax`` is None.
+    """
+    if ax is None:
+        gs, plot_locs = prepare_gridspec_figure(n_cols=min(n_cols, n_panels), n_plots=n_panels)
+        fig = plt.figure(**figure_kwargs)
+        return fig, [fig.add_subplot(gs[loc]) for loc in plot_locs]
+
+    if figure_kwargs:
+        raise ValueError(
+            f"Figure keywords {sorted(figure_kwargs)} apply only to a new figure, and cannot be combined with ax."
+        )
+    axes = [ax] if isinstance(ax, Axes) else list(np.asarray(ax, dtype=object).ravel())
+    if len(axes) != n_panels:
+        raise ValueError(f"Got {len(axes)} axes for {n_panels} panels.")
+    return cast(Figure, axes[0].get_figure(root=True)), axes
+
+
 def plot_lines(
     idata: dict[str, xr.DataTree],
     mod: CGEModel,
@@ -67,8 +90,9 @@ def plot_lines(
     rename_dict: dict[str, str] | None = None,
     legends: bool | list | None = None,
     cmap: str | None = None,
+    ax: Axes | Sequence[Axes] | None = None,
     **figure_kwargs,
-) -> plt.Figure:
+) -> Figure:
     """
     Plot each variable along the path, with stars at the optimizer's initial and final values.
 
@@ -95,8 +119,11 @@ def plot_lines(
     cmap : str, optional
         Name of a matplotlib colormap or color sequence, which colors the lines of an indexed variable. Default is
         None, which uses ``"tab10"``.
+    ax : matplotlib.axes.Axes or sequence of matplotlib.axes.Axes, optional
+        Axes to draw into, one per variable. Default is None, which draws a new figure with a grid of ``n_cols``
+        columns.
     **figure_kwargs
-        Passed to ``plt.figure``. Default ``figsize`` is ``(15, 9)`` and default ``dpi`` is 144.
+        Passed to ``plt.figure`` when ``ax`` is None.
 
     Returns
     -------
@@ -160,13 +187,7 @@ def plot_lines(
             'Cannot plot results of optimizer, provided results has no "optimizer" group'
         )
 
-    n_vars = len(var_names)
-    n_cols = min(n_cols, n_vars)
-    gs, plot_locs = prepare_gridspec_figure(n_cols=n_cols, n_plots=n_vars)
-
-    figure_kwargs.setdefault("figsize", (15, 9))
-    figure_kwargs.setdefault("dpi", 144)
-    fig = plt.figure(**figure_kwargs)
+    fig, axes = _panel_axes(ax, n_panels=len(var_names), n_cols=n_cols, figure_kwargs=figure_kwargs)
     cmap = "tab10" if cmap is None else cmap
 
     if cmap in plt.colormaps:
@@ -180,8 +201,7 @@ def plot_lines(
     else:
         raise ValueError(f"Colormap {cmap} not found in matplotlib.")
 
-    for idx, var in enumerate(var_names):
-        axis = fig.add_subplot(gs[plot_locs[idx]])
+    for axis, var in zip(axes, var_names):
         axis.set(xlabel=None)
 
         if plot_path:
@@ -227,7 +247,8 @@ def plot_lines(
             spine.set_visible(False)
         axis.grid(ls="--", lw=0.5)
 
-    fig.tight_layout()
+    if ax is None:
+        fig.tight_layout()
     return fig
 
 
@@ -239,8 +260,9 @@ def plot_areas(
     shock_name: str | None = None,
     rename_dict: dict[str, str] | None = None,
     cmap: str | Colormap | None = None,
+    ax: Sequence[Axes] | None = None,
     **plot_kwargs,
-) -> plt.Figure:
+) -> Figure:
     """
     Draw treemaps of indexed variables before and after a shock, side by side, with one tile per label.
 
@@ -264,6 +286,9 @@ def plot_areas(
         Tile labels, keyed by coordinate label. Default is None, which labels each tile with its coordinate label.
     cmap : str or matplotlib.colors.Colormap, optional
         Colormap of the tiles. Default is None, which uses ``"tab10"``.
+    ax : sequence of matplotlib.axes.Axes, optional
+        Two axes to draw the pre-shock and post-shock treemaps into. Default is None, which draws a new figure with
+        the two side by side.
     **plot_kwargs
         Passed to ``squarify.plot``.
 
@@ -333,7 +358,7 @@ def plot_areas(
     if shock_name is None:
         shock_name = "Shock"
 
-    fig, _ax = plt.subplots(1, 2, figsize=(14, 4))
+    fig, axes = _panel_axes(ax, n_panels=2, n_cols=2, figure_kwargs={})
 
     if cmap is None:
         cmap = plt.colormaps["tab10"]
@@ -371,7 +396,7 @@ def plot_areas(
 
     colors = cmap(np.linspace(0, 1, len(pre_data)))
     for axis, data, title in zip(
-        fig.axes, [pre_data, post_data], [f"Pre-{shock_name}", f"Post-{shock_name}"]
+        axes, [pre_data, post_data], [f"Pre-{shock_name}", f"Post-{shock_name}"]
     ):
         axis.grid(ls="--", lw=0.5)
         axis.set(title=title)
@@ -484,8 +509,9 @@ def plot_bar(
     labelsize=12,
     xlabel_rotation=0,
     legend=True,
+    ax: Axes | Sequence[Axes] | None = None,
     **figure_kwargs,
-):
+) -> Figure:
     """
     Plot bar charts of how variables change between the start and the end of a simulation.
 
@@ -528,9 +554,11 @@ def plot_bar(
         Rotation of the x tick labels, in degrees. Default is 0.
     legend : bool, optional
         Add a legend to each panel. Default is True.
+    ax : matplotlib.axes.Axes or sequence of matplotlib.axes.Axes, optional
+        Axes to draw into, one per variable, or a single one when ``plot_together`` is True. Default is None, which
+        draws a new figure.
     **figure_kwargs
-        Passed to ``plt.figure``, or to ``plt.subplots`` when ``plot_together`` is True. ``dpi`` and ``figsize``
-        default to 144 and ``(15, 9)``.
+        Passed to ``plt.figure`` when ``ax`` is None.
 
     Returns
     -------
@@ -653,8 +681,6 @@ def plot_bar(
         initial_values = group["variables"].dataset.isel(step=0)
     initial_values = select(initial_values)
 
-    figure_kwargs.setdefault("figsize", (15, 9))
-    figure_kwargs.setdefault("dpi", 144)
     plot_one_bar = partial(
         _plot_one_bar,
         group_dict=group_dict,
@@ -667,11 +693,10 @@ def plot_bar(
     )
 
     if not plot_together:
-        n_cols = min(n_cols, len(var_names))
-        gs, plot_locs = prepare_gridspec_figure(n_cols=n_cols, n_plots=len(var_names))
-        fig = plt.figure(**figure_kwargs)
-        for idx, var in enumerate(var_names):
-            axis = cast(Axes, fig.add_subplot(gs[plot_locs[idx]]))
+        fig, axes = _panel_axes(
+            ax, n_panels=len(var_names), n_cols=n_cols, figure_kwargs=figure_kwargs
+        )
+        for axis, var in zip(axes, var_names):
             plot_one_bar(_bar_frame(data[[var]]), _bar_frame(initial_values[[var]]), axis)
             axis.set(title=var)
         return fig
@@ -688,7 +713,7 @@ def plot_bar(
         )
         raise ValueError(msg)
 
-    fig, ax = plt.subplots(**figure_kwargs)
-    plot_one_bar(_bar_frame(data), _bar_frame(initial_values), ax)
+    fig, (axis,) = _panel_axes(ax, n_panels=1, n_cols=1, figure_kwargs=figure_kwargs)
+    plot_one_bar(_bar_frame(data), _bar_frame(initial_values), axis)
 
     return fig
