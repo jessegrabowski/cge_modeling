@@ -176,7 +176,7 @@ def test_sparse_simulation_matches_the_dense_simulation(model_id, build, calibra
         initial_state, final_delta_pct=shock, n_path_steps=20, progressbar=False
     )
 
-    assert sparse_result["optim_res"].success
+    assert sparse_result["optimizer_result"].converged
     for stage in ("path", "optimizer"):
         for name, values in dense_result[stage]["variables"].dataset.data_vars.items():
             np.testing.assert_allclose(
@@ -273,8 +273,8 @@ def test_umfpack_solves_every_linear_system_of_the_root_and_the_path(monkeypatch
         progressbar=False,
     )
 
-    assert root_result["optim_res"].success
-    assert root_calls == root_result["optim_res"].nit
+    assert root_result["optimizer_result"].converged
+    assert root_calls == root_result["optimizer_result"].nit
     assert len(calls) - root_calls == 4 * 10
 
 

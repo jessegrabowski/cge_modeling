@@ -93,7 +93,7 @@ def test_labor_supply_shock_reaches_an_equilibrium(
     }
     x, theta = variable_dict_to_flat_array(final, model.variables, model.parameters)
 
-    assert result["optim_res"].success
+    assert result["optimizer_result"].converged
     np.testing.assert_allclose(final["L_s"], 0.5 * calibrated["L_s"])
     np.testing.assert_allclose(model.f_system(x, theta), 0.0, atol=1e-8)
 
@@ -138,7 +138,7 @@ def test_model_3_labor_supply_shock_clears_every_market():
     root = result["optimizer"]["variables"].dataset.isel(step=-1, drop=True)
     path = result["path"]["variables"].dataset.isel(step=-1, drop=True)
 
-    assert result["optim_res"].success
+    assert result["optimizer_result"].converged
     np.testing.assert_allclose(float(root["resid"]), 0.0, atol=1e-8)
     np.testing.assert_allclose(root["P"].sel(i="agriculture"), 1.0)
     np.testing.assert_allclose(
@@ -197,7 +197,7 @@ def test_model_4_doubling_the_exchange_rate_doubles_prices_and_leaves_quantities
     )
     root = result["optimizer"]["variables"].dataset.isel(step=-1, drop=True)
 
-    assert result["optim_res"].success
+    assert result["optimizer_result"].converged
     for name in ["E", "M", "Ds", "Dd", "Qs", "Qd", "Cn", "Z"]:
         np.testing.assert_allclose(float(root[name]), calibrated[name], rtol=1e-8, err_msg=name)
     for name in ["Pe", "Pm", "Pd", "Pt", "Px", "Pq", "Tax", "Y", "S", "Sg"]:
@@ -233,7 +233,7 @@ def test_model_4_tariff_cut_reproduces_the_published_sales_tax_increase():
     )
     root = result["optimizer"]["variables"].dataset.isel(step=-1, drop=True)
 
-    assert result["optim_res"].success
+    assert result["optimizer_result"].converged
     for name, value in published.items():
         np.testing.assert_allclose(float(root[name]), value, atol=0.005, err_msg=name)
 
@@ -353,7 +353,7 @@ def test_reassigned_indexed_parameter_is_solved_for():
         initial_state=benchmark, final_values={"C": np.array([4.5, 4.5])}, progressbar=False
     )
 
-    assert result["optim_res"].success
+    assert result["optimizer_result"].converged
     np.testing.assert_allclose(result["optimizer"]["variables"]["g"].isel(step=-1), [0.5, 0.5])
 
 
@@ -418,7 +418,7 @@ def test_model_5_abolishing_the_manufactures_tax_clears_every_market():
         + calibrated["theta_G"] * root["P_G"]
     )
 
-    assert result["optim_res"].success
+    assert result["optimizer_result"].converged
     np.testing.assert_allclose(float(root["resid"]), 0.0, atol=1e-10)
     np.testing.assert_allclose(float(path["resid"]), 0.0, atol=1e-10)
     np.testing.assert_allclose(price_index, 1.0)
@@ -515,6 +515,24 @@ def test_simulate_starts_from_the_calibration_of_an_indexed_model():
     )
 
     np.testing.assert_allclose(result["optimizer"]["variables"]["Y"].isel(step=-1), [110.0, 220.0])
+
+
+def test_simulate_returns_one_tree_with_the_path_and_the_optimizer_result():
+    with CGEModel(coords={"sector": ["Agriculture", "Industry"]}) as model:
+        Y = cm.Variable("Y", dims="sector")
+        L = cm.Parameter("L", dims="sector")
+        A = cm.Parameter("A", dims="sector")
+        cm.Equation("Production", Y, A * L)
+    state = {"Y": np.array([100.0, 200.0]), "L": np.array([50.0, 40.0]), "A": np.array([2.0, 5.0])}
+
+    result = model.simulate(
+        initial_state=state, final_delta_pct={"A": 1.1}, n_path_steps=10, progressbar=False
+    )
+
+    assert set(result.children) == {"path", "optimizer", "optimizer_result"}
+    assert result["optimizer_result"].converged.item()
+    assert list(result["optimizer_result"].fun.unpacked_equation) == model.unpacked_equation_names
+    assert set(result["optimizer"]["variables"].dataset.dims) == {"step", "sector"}
 
 
 def test_simulate_compiles_the_functions_a_later_call_needs():
