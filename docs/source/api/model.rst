@@ -19,6 +19,7 @@ Model components
     Variable
     Parameter
     Equation
+    Deterministic
 
 Compile cache
 -------------

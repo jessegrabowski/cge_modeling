@@ -7,6 +7,7 @@ import xarray.testing as xr_testing
 
 from pytensor.graph import rewrite_graph
 from pytensor.graph.traversal import explicit_graph_inputs
+from pytensor.xtensor import as_xtensor
 
 from cge_modeling import CGEModel
 from cge_modeling import model as cm
@@ -651,7 +652,7 @@ def test_object_registration_needs_an_active_model():
 @pytest.mark.parametrize(
     "register, message",
     [
-        (lambda: cm.Parameter("Y"), "already has a variable or parameter named 'Y'"),
+        (lambda: cm.Parameter("Y"), "already has a variable, parameter or deterministic named 'Y'"),
         (lambda: cm.Variable("Z", dims="k"), r"dims \['k'\] that are not in the model coords"),
         (lambda: cm.Variable("i"), "'i' conflicts with an existing dimension name"),
     ],
@@ -718,7 +719,9 @@ def test_registered_objects_are_retrievable_by_name():
         P = cm.Variable("P", dims="i")
 
     assert model["P"] is P
-    with pytest.raises(KeyError, match="'Q' is not a variable or parameter registered"):
+    with pytest.raises(
+        KeyError, match="'Q' is not a variable, parameter or deterministic registered"
+    ):
         model["Q"]
 
 
@@ -740,3 +743,39 @@ def test_nested_contexts_register_on_the_innermost_model():
 
     assert inner.variable_names == ["inner_variable"]
     assert outer.variable_names == ["outer_variable"]
+
+
+def test_deterministic_dims_follow_the_model_coords_order():
+    with CGEModel(coords={"i": ["a", "b"], "j": ["x", "y", "z"]}) as model:
+        P = cm.Variable("P", dims=("j", "i"))
+        cm.Equation("prices", P, 1.0)
+        deterministic = cm.Deterministic("P_squared", P**2)
+
+    assert deterministic.type.dims == ("i", "j")
+    assert model["P_squared"] is deterministic
+    assert model.deterministics[0].dims == ("i", "j")
+
+
+@pytest.mark.parametrize(
+    "register, message",
+    [
+        (
+            lambda P: cm.Deterministic("P", P * 2),
+            "already has a variable, parameter or deterministic",
+        ),
+        (
+            lambda P: cm.Deterministic("constant", as_xtensor(1.0)),
+            "uses no variables or parameters",
+        ),
+        (
+            lambda P: cm.Deterministic("renamed", P.rename(i="k")),
+            r"dims \['k'\] that are not in the model",
+        ),
+    ],
+    ids=["duplicate_name", "no_model_objects", "unknown_dim"],
+)
+def test_invalid_deterministic_raises(register, message):
+    with pytest.raises(ValueError, match=message):
+        with CGEModel(coords={"i": ["a", "b"]}):
+            P = cm.Variable("P", dims="i")
+            register(P)

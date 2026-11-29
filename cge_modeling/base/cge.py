@@ -28,6 +28,7 @@ from pytensor.graph.replace import graph_replace
 from pytensor.graph.traversal import explicit_graph_inputs
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.basic import xtensor_from_tensor
+from pytensor.xtensor.type import XTensorVariable
 from scipy.optimize import OptimizeResult
 
 from cge_modeling.base.context import ModelObjectVariable, XTensorEquation, model_stack
@@ -35,7 +36,7 @@ from cge_modeling.base.function_wrappers import (
     select_free_variable_entries,
     wrap_compiled_function_for_scipy,
 )
-from cge_modeling.base.primitives import Parameter, Variable
+from cge_modeling.base.primitives import Deterministic, Parameter, Variable
 from cge_modeling.base.utilities import (
     _replace_dim_marker_with_dim_name,
     create_final_param_dict,
@@ -163,6 +164,8 @@ class CGEModel:
 
         self._model_objects: dict[str, ModelObjectVariable] = {}
         self._xtensor_equations: dict[str, XTensorEquation] = {}
+        self._deterministics: dict[str, Deterministic] = {}
+        self._deterministic_expressions: dict[str, XTensorVariable] = {}
         self._context_tokens: list = []
 
         self._compiled: Sequence[CompiledFunctions] = []
@@ -200,13 +203,16 @@ class CGEModel:
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         model_stack.reset(self._context_tokens.pop())
 
-    def __getitem__(self, name: str) -> ModelObjectVariable:
-        """Return the variable or parameter named ``name`` that was registered in a ``with`` block."""
+    def __getitem__(self, name: str) -> XTensorVariable:
+        """Return the variable, parameter or deterministic named ``name`` that was registered in a ``with`` block."""
+        if name in self._deterministic_expressions:
+            return self._deterministic_expressions[name]
         try:
             return self._model_objects[name]
         except KeyError:
             raise KeyError(
-                f"{name!r} is not a variable or parameter registered in a `with` block on this model."
+                f"{name!r} is not a variable, parameter or deterministic registered in a `with` block on this "
+                "model."
             ) from None
 
     def label_positions(self, dim: str, labels: Any) -> int | list[int]:
@@ -316,6 +322,20 @@ class CGEModel:
                 [equation.lhs, equation.rhs], replace=replacements, strict=False
             )
             clone._register_model_equation(name=equation.name, lhs=lhs, rhs=rhs)
+
+        for deterministic in self.deterministics:
+            expression = graph_replace(
+                self._deterministic_expressions[deterministic.name],
+                replace=replacements,
+                strict=False,
+            )
+            clone._register_deterministic(
+                name=deterministic.name,
+                expression=expression,
+                description=deterministic.description,
+                latex_name=deterministic.latex_name,
+                extend_subscript=deterministic.extend_subscript,
+            )
 
         return clone
 
@@ -439,10 +459,7 @@ class CGEModel:
         latex_name: str | None,
         extend_subscript: bool | int,
     ) -> ModelObjectVariable:
-        if name in self.variable_names + self.parameter_names:
-            raise ValueError(f"The model already has a variable or parameter named {name!r}.")
-        if name in self.coords:
-            raise ValueError(f"Name {name!r} conflicts with an existing dimension name.")
+        self._check_object_name(name)
 
         object_class = Variable if kind == "variable" else Parameter
         obj = object_class(
@@ -470,6 +487,62 @@ class CGEModel:
         self._model_objects[name] = xtensor
         return xtensor
 
+    def _check_object_name(self, name: str) -> None:
+        if name in self.variable_names + self.parameter_names + self.deterministic_names:
+            raise ValueError(
+                f"The model already has a variable, parameter or deterministic named {name!r}."
+            )
+        if name in self.coords:
+            raise ValueError(f"Name {name!r} conflicts with an existing dimension name.")
+
+    def _check_expression(self, label: str, expression: XTensorVariable) -> None:
+        """Check that ``expression`` has only model dims and is built from this model's variables and parameters."""
+        unknown_dims = [dim for dim in expression.type.dims if dim not in self.coords]
+        if unknown_dims:
+            raise ValueError(
+                f"{label} has dims {unknown_dims} that are not in the model coords {list(self.coords)}."
+            )
+
+        model_tensors = {obj.owner.inputs[0] for obj in self._model_objects.values()}
+        inputs = list(explicit_graph_inputs([expression]))
+        if not inputs:
+            raise ValueError(f"{label} uses no variables or parameters of the model.")
+        foreign_inputs = [variable for variable in inputs if variable not in model_tensors]
+        if foreign_inputs:
+            raise ValueError(
+                f"{label} uses inputs that are not objects of this model: {foreign_inputs}."
+            )
+
+    def _register_deterministic(
+        self,
+        name: str,
+        expression: Any,
+        description: str | None,
+        latex_name: str | None,
+        extend_subscript: bool | int,
+    ) -> XTensorVariable:
+        self._check_object_name(name)
+        if isinstance(expression, bool):
+            raise TypeError(
+                f"The expression of deterministic {name!r} is a bool. Build it from the model's variables and "
+                "parameters with arithmetic, not comparisons."
+            )
+
+        expression = as_xtensor(expression)
+        self._check_expression(f"Deterministic {name!r}", expression)
+        dims = [dim for dim in self.coords if dim in expression.type.dims]
+        expression = expression.transpose(*dims)
+
+        self._deterministics[name] = Deterministic(
+            name=name,
+            dims=tuple(dims),
+            description=description,
+            latex_name=latex_name,
+            extend_subscript=extend_subscript,
+        )
+        self._deterministic_expressions[name] = expression
+        return expression
+
     def _register_model_equation(self, name: str, lhs: Any, rhs: Any) -> XTensorEquation:
         if name in self.equation_names:
             raise ValueError(f"The model already has an equation named {name!r}.")
@@ -482,22 +555,7 @@ class CGEModel:
 
         lhs, rhs = as_xtensor(lhs), as_xtensor(rhs)
         residual = lhs - rhs
-
-        unknown_dims = [dim for dim in residual.type.dims if dim not in self.coords]
-        if unknown_dims:
-            raise ValueError(
-                f"Equation {name!r} has dims {unknown_dims} that are not in the model coords {list(self.coords)}."
-            )
-
-        model_tensors = {obj.owner.inputs[0] for obj in self._model_objects.values()}
-        inputs = list(explicit_graph_inputs([residual]))
-        if not inputs:
-            raise ValueError(f"Equation {name!r} uses no variables or parameters of the model.")
-        foreign_inputs = [variable for variable in inputs if variable not in model_tensors]
-        if foreign_inputs:
-            raise ValueError(
-                f"Equation {name!r} uses inputs that are not objects of this model: {foreign_inputs}."
-            )
+        self._check_expression(f"Equation {name!r}", residual)
 
         residual = residual.transpose(*[dim for dim in self.coords if dim in residual.type.dims])
 
@@ -725,6 +783,16 @@ class CGEModel:
     def equations(self) -> list[XTensorEquation]:
         """The equations :func:`~cge_modeling.model.Equation` registered on the model, in declaration order."""
         return list(self._xtensor_equations.values())
+
+    @property
+    def deterministic_names(self) -> list[str]:
+        """The names of the model's deterministics, in declaration order."""
+        return list(self._deterministics)
+
+    @property
+    def deterministics(self) -> list[Deterministic]:
+        """The model's deterministics, in declaration order."""
+        return list(self._deterministics.values())
 
     @property
     def unpacked_equation_names(self) -> list[str]:
