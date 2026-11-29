@@ -11,6 +11,7 @@ from pytensor.compile import Function
 from pytensor.graph import rewrite_graph
 
 from cge_modeling import CGEModel
+from cge_modeling.compile.cache import compile_pytensor_function
 from cge_modeling.compile.constants import CompiledFunctions, SparseSolver, StepMethod
 from cge_modeling.compile.path import (
     STEP_FUNCTIONS,
@@ -256,7 +257,7 @@ def compile_pytensor_cge_functions(
             vectorize_jacobian=vectorize_jacobian,
             jacobian=jac,
         )
-        f_path = pytensor.function(path_inputs, trajectory, mode=mode)
+        f_path = compile_pytensor_function(path_inputs, trajectory, mode=mode)
     elif "path" in functions_to_compile:
         if use_sparse_matrices:
             f_tangent = compile_sparse_path_tangent(
@@ -272,7 +273,7 @@ def compile_pytensor_cge_functions(
             *tangent_inputs, x_step = path_tangent(
                 system, variables, parameters, vectorize_jacobian=vectorize_jacobian, jacobian=jac
             )
-            f_tangent = pytensor.function(tangent_inputs, x_step, mode=mode)
+            f_tangent = compile_pytensor_function(tangent_inputs, x_step, mode=mode)
 
         f_path = partial(
             follow_path_with_python_loop,
