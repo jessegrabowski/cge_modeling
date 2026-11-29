@@ -205,6 +205,10 @@ gxx_win-64 = "16.1.*"
 [tool.pixi.pypi-dependencies]
 cge_modeling = { path = ".", editable = true }
 
+# UMFPACK links SuiteSparse, so it comes from conda-forge, not from the dev extra on PyPI.
+[tool.pixi.feature.dev.dependencies]
+scikit-umfpack = "<1"
+
 [tool.pixi.feature.py312.dependencies]
 python = "3.12.*"
 
