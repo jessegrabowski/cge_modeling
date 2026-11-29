@@ -2,11 +2,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
-import networkx as nx
 import numpy as np
 import pytensor.tensor as pt
 import scipy.sparse as sp
 
+from numba import njit
 from pytensor.compile.mode import Mode
 from pytensor.graph.replace import vectorize_graph
 from scipy.sparse.linalg import spsolve
@@ -19,6 +19,11 @@ def color_jacobian_columns(pattern: np.ndarray) -> np.ndarray:
     """
     Color the columns of a Jacobian sparsity pattern so that no two columns of one color share a nonzero row.
 
+    Columns are colored greedily in order of decreasing distance-2 degree, each taking the smallest color that no
+    column sharing a row with it already has. The algorithm is ``partial_distance2_coloring`` from
+    SparseMatrixColorings.jl (Dalle and Montoison, https://github.com/gdalle/SparseMatrixColorings.jl, MIT license),
+    ported from its Python adaptation in asdex 0.6.2 (Hill, https://github.com/adrhill/asdex, MIT license).
+
     Parameters
     ----------
     pattern : ndarray of bool
@@ -29,18 +34,85 @@ def color_jacobian_columns(pattern: np.ndarray) -> np.ndarray:
     colors : ndarray of int
         Color of each column, numbered from 0.
     """
-    incidence = sp.csc_array(pattern.astype(np.int64))
-    overlap = (incidence.T @ incidence).tocoo()
-    off_diagonal = overlap.row != overlap.col
-
-    graph = nx.Graph()
-    graph.add_nodes_from(range(pattern.shape[1]))
-    graph.add_edges_from(
-        zip(overlap.row[off_diagonal].tolist(), overlap.col[off_diagonal].tolist())
+    rows, columns = np.nonzero(pattern)
+    return _greedy_distance2_coloring(
+        side=columns, other=rows, n_side=pattern.shape[1], n_other=pattern.shape[0]
     )
-    coloring = nx.greedy_color(graph, strategy="saturation_largest_first")
 
-    return np.array([coloring[column] for column in range(pattern.shape[1])], dtype=np.int64)
+
+def _greedy_distance2_coloring(
+    side: np.ndarray, other: np.ndarray, n_side: int, n_other: int
+) -> np.ndarray:
+    """Color the ``side`` vertices of the bipartite graph whose edges are ``(side[e], other[e])``."""
+    side, other = side.astype(np.int32), other.astype(np.int32)
+    side_indptr, side_neighbors = _incidence(side, other, n_side)
+    other_indptr, other_neighbors = _incidence(other, side, n_other)
+    degrees = _distance2_degrees(n_side, side_indptr, side_neighbors, other_indptr, other_neighbors)
+    order = np.argsort(-degrees, kind="stable")
+    return _distance2_coloring(
+        n_side, side_indptr, side_neighbors, other_indptr, other_neighbors, order
+    ).astype(np.int64)
+
+
+def _incidence(
+    vertices: np.ndarray, neighbors: np.ndarray, n_vertices: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the CSR adjacency of a bipartite graph side, with each vertex's neighbors sorted ascending.
+
+    Ported from ``_build_csr`` in asdex 0.6.2 (https://github.com/adrhill/asdex, MIT license)."""
+    order = np.lexsort((neighbors, vertices))
+    counts = np.bincount(vertices[order], minlength=n_vertices).astype(np.int32)
+    indptr = np.zeros(n_vertices + 1, dtype=np.int32)
+    np.cumsum(counts, out=indptr[1:])
+    return indptr, neighbors[order].astype(np.int32)
+
+
+@njit(cache=True)
+def _distance2_degrees(n_vertices, side_indptr, side_neighbors, other_indptr, other_neighbors):
+    """Count the distance-2 neighbors of each vertex.
+
+    Ported from asdex 0.6.2 (https://github.com/adrhill/asdex, MIT license), which adapts the LargestFirst order of
+    SparseMatrixColorings.jl (https://github.com/gdalle/SparseMatrixColorings.jl, MIT license)."""
+    # A vertex's stamp marks the distance-2 neighbors already counted for it, so no per-vertex set is allocated.
+    visited = np.zeros(n_vertices, dtype=np.int32)
+    degrees = np.zeros(n_vertices, dtype=np.int32)
+    for vertex in range(n_vertices):
+        stamp = vertex + 1
+        for position in range(side_indptr[vertex], side_indptr[vertex + 1]):
+            middle = side_neighbors[position]
+            for other_position in range(other_indptr[middle], other_indptr[middle + 1]):
+                neighbor = other_neighbors[other_position]
+                if neighbor != vertex and visited[neighbor] != stamp:
+                    degrees[vertex] += 1
+                    visited[neighbor] = stamp
+    return degrees
+
+
+@njit(cache=True)
+def _distance2_coloring(
+    n_vertices, side_indptr, side_neighbors, other_indptr, other_neighbors, order
+):
+    """Give each vertex, in ``order``, the smallest color none of its distance-2 neighbors has.
+
+    Ported from asdex 0.6.2 (https://github.com/adrhill/asdex, MIT license), which adapts
+    ``partial_distance2_coloring`` from SparseMatrixColorings.jl (https://github.com/gdalle/SparseMatrixColorings.jl,
+    MIT license)."""
+    # forbidden[color] == stamp marks a color a distance-2 neighbor of the current vertex already uses.
+    colors = np.full(n_vertices, -1, dtype=np.int32)
+    forbidden = np.zeros(n_vertices + 1, dtype=np.int32)
+    for vertex in order:
+        stamp = vertex + 1
+        for position in range(side_indptr[vertex], side_indptr[vertex + 1]):
+            middle = side_neighbors[position]
+            for other_position in range(other_indptr[middle], other_indptr[middle + 1]):
+                neighbor_color = colors[other_neighbors[other_position]]
+                if neighbor_color >= 0:
+                    forbidden[neighbor_color] = stamp
+        color = 0
+        while color < n_vertices and forbidden[color] == stamp:
+            color += 1
+        colors[vertex] = color
+    return colors
 
 
 @dataclass(frozen=True)

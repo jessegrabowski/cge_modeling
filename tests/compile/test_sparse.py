@@ -35,6 +35,17 @@ def test_coloring_never_shares_a_color_within_a_row_of_a_tridiagonal_pattern():
     assert colors.max() + 1 == 3
 
 
+def test_coloring_never_shares_a_color_within_a_row_of_a_pattern_with_one_dense_row():
+    rng = np.random.default_rng(0)
+    pattern = rng.uniform(size=(200, 200)) < 0.01
+    pattern[0, :150] = True
+
+    colors = color_jacobian_columns(pattern)
+
+    for row in pattern:
+        assert len(set(colors[row])) == row.sum()
+
+
 def test_layout_assembles_the_jacobian_from_its_compressed_columns():
     rng = np.random.default_rng(0)
     pattern = rng.uniform(size=(12, 15)) < 0.2
