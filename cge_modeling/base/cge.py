@@ -56,6 +56,7 @@ from cge_modeling.compile.constants import (
     SparseSolver,
     StepMethod,
 )
+from cge_modeling.compile.deterministics import compile_batched_deterministics
 from cge_modeling.compile.sparse import sparse_linear_solver
 from cge_modeling.solvers.sparse_root import default_root_solver, sparse_root
 from cge_modeling.tools.latex import equation_to_latex
@@ -1910,6 +1911,84 @@ class CGEModel:
             )
 
         return return_values
+
+    def _compute_deterministics(
+        self,
+        tree: xr.DataTree,
+        var_names: str | Sequence[str] | None,
+        extend_tree: bool,
+        mode: str | None,
+    ) -> xr.Dataset | xr.DataTree:
+        names = (
+            self.deterministic_names
+            if var_names is None
+            else list(ensure_input_is_sequence(var_names))
+        )
+        if not names:
+            raise ValueError(
+                "The model has no deterministics. Declare them with cm.Deterministic in a `with model:` block."
+            )
+        unknown = [name for name in names if name not in self.deterministic_names]
+        if unknown:
+            raise ValueError(
+                f"{unknown} are not deterministics of the model. Its deterministics are {self.deterministic_names}."
+            )
+
+        states = xr.merge(
+            [
+                tree.children["variables"].to_dataset(inherit=False),
+                tree.children["parameters"].to_dataset(inherit=False),
+            ],
+            join="exact",
+        )
+        objects = self.variables + self.parameters
+        missing = [obj.name for obj in objects if obj.name not in states]
+        if missing:
+            raise ValueError(
+                f"tree has no values for {missing}. Pass a tree with a value for every variable and parameter, such as "
+                "the result of calibrate or a group of a simulate result."
+            )
+
+        batch_dims = [dim for dim in states.dims if dim not in self.coords]
+        batch_shape = tuple(states.sizes[dim] for dim in batch_dims)
+        n_states = math.prod(batch_shape)
+
+        inputs = [self[obj.name].owner.inputs[0] for obj in objects]
+        input_values = [
+            states[obj.name]
+            .transpose(*batch_dims, *obj.dims)
+            .to_numpy()
+            .astype(tensor.type.dtype)
+            .reshape((n_states, *tensor.type.shape))
+            for obj, tensor in zip(objects, inputs, strict=True)
+        ]
+
+        f_deterministics = compile_batched_deterministics(
+            expressions=[self[name] for name in names], inputs=inputs, mode=_compile_mode(mode)
+        )
+        outputs = f_deterministics(*input_values)
+
+        batch_coords = {
+            coord_name: coord
+            for coord_name, coord in states.coords.items()
+            if set(coord.dims) <= set(batch_dims)
+        }
+        deterministics = xr.Dataset(
+            {
+                name: (
+                    (*batch_dims, *self[name].type.dims),
+                    value.reshape((*batch_shape, *value.shape[1:])),
+                )
+                for name, value in zip(names, outputs, strict=True)
+            },
+            coords={**self.coords, **batch_coords},
+        )
+
+        if not extend_tree:
+            return deterministics
+        extended = tree.copy()
+        extended["deterministics"] = deterministics
+        return extended
 
     def check_for_equilibrium(
         self,

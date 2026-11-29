@@ -3,6 +3,7 @@ import logging
 
 import numpy as np
 import pytest
+import xarray as xr
 import xarray.testing as xr_testing
 
 from pytensor.graph import rewrite_graph
@@ -745,6 +746,54 @@ def test_nested_contexts_register_on_the_innermost_model():
     assert outer.variable_names == ["outer_variable"]
 
 
+def test_deterministics_are_evaluated_at_every_step_of_the_path():
+    with CGEModel(coords={"sector": ["Agriculture", "Industry"]}) as model:
+        Y = cm.Variable("Y", dims="sector")
+        L = cm.Parameter("L", dims="sector")
+        A = cm.Parameter("A", dims="sector")
+        cm.Equation("Production", Y, A * L)
+    state = {"Y": np.array([100.0, 200.0]), "L": np.array([50.0, 40.0]), "A": np.array([2.0, 5.0])}
+
+    result = model.simulate(
+        initial_state=state,
+        final_delta_pct={"A": 1.1},
+        n_path_steps=10,
+        solve_every=5,
+        progressbar=False,
+    )
+
+    with model.copy() as extended:
+        cm.Deterministic("total_output", extended["Y"].sum("sector"))
+        cm.Deterministic("productivity", extended["Y"] / extended["L"])
+        path = cm.compute_deterministics(result["path"], extend_tree=True)
+
+    Y = result["path"]["variables"]["Y"]
+    L = result["path"]["parameters"]["L"]
+    xr_testing.assert_allclose(path["deterministics"]["total_output"], Y.sum("sector"))
+    xr_testing.assert_allclose(path["deterministics"]["productivity"], Y / L)
+    xr_testing.assert_identical(path["variables"], result["path"]["variables"])
+    xr_testing.assert_identical(path["converged"], result["path"]["converged"])
+    assert "deterministics" not in result["path"].children
+    assert model.deterministic_names == []
+
+
+def test_deterministics_of_a_single_state_have_no_step_dim():
+    with CGEModel(coords={"sector": ["Agriculture", "Industry"]}) as model:
+        Y = cm.Variable("Y", dims="sector")
+        L = cm.Parameter("L", dims="sector")
+        A = cm.Parameter("A", dims="sector")
+        cm.Equation("Production", Y, A * L)
+        cm.Deterministic("total_output", Y.sum("sector"))
+        cm.Deterministic("productivity", Y / L)
+
+    state = model.calibrate({"Y": np.array([100.0, 200.0]), "L": np.array([50.0, 40.0])})
+    deterministics = cm.compute_deterministics(state, var_names="productivity", model=model)
+
+    assert list(deterministics.data_vars) == ["productivity"]
+    assert deterministics["productivity"].dims == ("sector",)
+    np.testing.assert_allclose(deterministics["productivity"], [2.0, 5.0])
+
+
 def test_deterministic_dims_follow_the_model_coords_order():
     with CGEModel(coords={"i": ["a", "b"], "j": ["x", "y", "z"]}) as model:
         P = cm.Variable("P", dims=("j", "i"))
@@ -754,6 +803,22 @@ def test_deterministic_dims_follow_the_model_coords_order():
     assert deterministic.type.dims == ("i", "j")
     assert model["P_squared"] is deterministic
     assert model.deterministics[0].dims == ("i", "j")
+
+
+def test_copy_carries_deterministics():
+    with CGEModel(coords={"sector": ["Agriculture", "Industry"]}) as model:
+        Y = cm.Variable("Y", dims="sector")
+        L = cm.Parameter("L", dims="sector")
+        A = cm.Parameter("A", dims="sector")
+        cm.Equation("Production", Y, A * L)
+        cm.Deterministic("total_output", Y.sum("sector"), description="Total output")
+
+    clone = model.copy()
+    state = model.calibrate({"Y": np.array([100.0, 200.0]), "L": np.array([50.0, 40.0])})
+
+    assert clone["total_output"] is not model["total_output"]
+    assert clone.deterministics[0].description == "Total output"
+    np.testing.assert_allclose(cm.compute_deterministics(state, model=clone)["total_output"], 300.0)
 
 
 @pytest.mark.parametrize(
@@ -779,3 +844,45 @@ def test_invalid_deterministic_raises(register, message):
         with CGEModel(coords={"i": ["a", "b"]}):
             P = cm.Variable("P", dims="i")
             register(P)
+
+
+@pytest.mark.parametrize(
+    "tree, var_names, message",
+    [
+        (lambda state: state, "missing", r"\['missing'\] are not deterministics of the model"),
+        (
+            lambda state: xr.DataTree.from_dict(
+                {
+                    "variables": state["variables"].to_dataset(),
+                    "parameters": state["parameters"].to_dataset().drop_vars("A"),
+                }
+            ),
+            None,
+            r"no values for \['A'\]",
+        ),
+    ],
+    ids=["unknown_name", "missing_values"],
+)
+def test_invalid_compute_deterministics_raises(tree, var_names, message):
+    with CGEModel(coords={"sector": ["Agriculture", "Industry"]}) as model:
+        Y = cm.Variable("Y", dims="sector")
+        L = cm.Parameter("L", dims="sector")
+        A = cm.Parameter("A", dims="sector")
+        cm.Equation("Production", Y, A * L)
+        cm.Deterministic("total_output", Y.sum("sector"))
+    state = model.calibrate({"Y": np.array([100.0, 200.0]), "L": np.array([50.0, 40.0])})
+
+    with pytest.raises(ValueError, match=message):
+        cm.compute_deterministics(tree(state), var_names=var_names, model=model)
+
+
+def test_compute_deterministics_needs_a_deterministic():
+    with CGEModel(coords={"sector": ["Agriculture", "Industry"]}) as model:
+        Y = cm.Variable("Y", dims="sector")
+        L = cm.Parameter("L", dims="sector")
+        A = cm.Parameter("A", dims="sector")
+        cm.Equation("Production", Y, A * L)
+    state = model.calibrate({"Y": np.array([100.0, 200.0]), "L": np.array([50.0, 40.0])})
+
+    with pytest.raises(ValueError, match="The model has no deterministics"):
+        cm.compute_deterministics(state, model=model)

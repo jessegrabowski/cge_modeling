@@ -1,4 +1,7 @@
+from collections.abc import Sequence
 from typing import Any
+
+import xarray as xr
 
 from pytensor.xtensor.type import XTensorVariable
 
@@ -227,4 +230,74 @@ def Deterministic(
         description=description,
         latex_name=latex_name,
         extend_subscript=extend_subscript,
+    )
+
+
+def compute_deterministics(
+    tree: xr.DataTree,
+    *,
+    var_names: str | Sequence[str] | None = None,
+    extend_tree: bool = False,
+    mode: str | None = None,
+    model: CGEModel | None = None,
+) -> xr.Dataset | xr.DataTree:
+    """
+    Evaluate a model's deterministics at every state in a calibration or simulation result.
+
+    Every state in ``tree`` is evaluated in one call of a single compiled function, vectorized over the dims of
+    ``tree`` that are not model dims, such as ``step``. Those dims carry over to the result.
+
+    Parameters
+    ----------
+    tree : xr.DataTree
+        A tree with ``variables`` and ``parameters`` children that hold a value for every variable and parameter of
+        the model, such as the result of :meth:`~cge_modeling.base.cge.CGEModel.calibrate`, or ``result["path"]``
+        or ``result["optimizer"]`` of :meth:`~cge_modeling.base.cge.CGEModel.simulate`.
+    var_names : str or sequence of str, optional
+        Names of the deterministics to evaluate. Default is None, which evaluates all of them.
+    extend_tree : bool, optional
+        Return a copy of ``tree`` with the deterministics in a ``deterministics`` child, replacing any it already
+        has. Default is False, which returns the deterministics alone.
+    mode : str, optional
+        PyTensor compile mode. Default is PyTensor's default mode.
+    model : CGEModel, optional
+        Model whose deterministics are evaluated. Default is None, which uses the model of the enclosing ``with``
+        block.
+
+    Returns
+    -------
+    deterministics : xr.Dataset or xr.DataTree
+        One data variable per deterministic, or ``tree`` extended with them when ``extend_tree`` is True.
+
+    Examples
+    --------
+    Add a deterministic to a copy of a model, then trace it along the path of a productivity shock:
+
+    .. code-block:: python
+
+        import numpy as np
+
+        import cge_modeling as cm
+
+        with cm.CGEModel(coords={"sector": ["Agriculture", "Industry"]}) as model:
+            Y = cm.Variable("Y", dims="sector", description="Output of each sector")
+            L = cm.Parameter("L", dims="sector", description="Labor employed in each sector")
+            A = cm.Parameter("A", dims="sector", description="Labor productivity of each sector")
+            cm.Equation("Production", Y, A * L)
+
+        values = {"Y": np.array([100.0, 200.0]), "L": np.array([50.0, 40.0]), "A": np.array([2.0, 5.0])}
+        result = model.simulate(initial_state=values,
+                                final_delta_pct={"A": 1.1},
+                                use_optimizer=False,
+                                n_path_steps=10,
+                                progressbar=False)
+
+        with model.copy() as extended:
+            cm.Deterministic("total_output", extended["Y"].sum("sector"), description="Total output")
+            path = cm.compute_deterministics(result["path"], extend_tree=True)
+
+        path["deterministics"]["total_output"]  # one value per step, from 300 to 330
+    """
+    return modelcontext(model)._compute_deterministics(
+        tree=tree, var_names=var_names, extend_tree=extend_tree, mode=mode
     )
