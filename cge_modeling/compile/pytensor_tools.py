@@ -139,6 +139,33 @@ def compile_with_packed_inputs(
     )
 
 
+def pullback_vector(
+    f: pt.TensorVariable, wrt: Sequence[pt.TensorVariable], cotangent: pt.TensorVariable
+) -> pt.TensorVariable:
+    """
+    Compute ``cotangent`` times the Jacobian of ``f``, flattened and concatenated over ``wrt``.
+
+    Product reductions in ``f`` are first marked free of zeros, as in :func:`pushforward`.
+
+    Parameters
+    ----------
+    f : TensorVariable
+        Vector output to differentiate.
+    wrt : sequence of TensorVariable
+        Inputs to differentiate with respect to.
+    cotangent : TensorVariable
+        Vector with the shape of ``f``.
+
+    Returns
+    -------
+    vjp : TensorVariable
+        Vector of length equal to the total size of ``wrt``, in the order of ``wrt``.
+    """
+    [output] = _with_zero_free_products([f])
+    parts = pullback([output], list(wrt), [cotangent], return_disconnected="zero")
+    return pt.concatenate([pt.atleast_1d(part).ravel() for part in parts])
+
+
 def pushforward(
     f: Sequence[pt.TensorVariable],
     wrt: Sequence[pt.TensorVariable],
@@ -166,10 +193,7 @@ def pushforward(
     jvp : list of TensorVariable
         The Jacobian-vector product of each output.
     """
-    outputs = cast(
-        list[pt.TensorVariable],
-        rewrite_graph(list(f), include=(), custom_rewrite=in2out(prod_to_no_zero_prod), clone=True),
-    )
+    outputs = _with_zero_free_products(f)
     cotangents = [output.zeros_like(dtype=pytensor.config.floatX) for output in outputs]
     input_cotangents = cast(
         list[pt.TensorVariable],
@@ -186,6 +210,14 @@ def pushforward(
         inner_product, cotangents, pt.ones_like(inner_product), disconnected_inputs="ignore"
     )
     return cast(list[pt.TensorVariable], list(cast(Sequence[pt.TensorVariable], jvp)))
+
+
+def _with_zero_free_products(f: Sequence[pt.TensorVariable]) -> list[pt.TensorVariable]:
+    """Return clones of ``f`` with product reductions marked free of zeros, so their pullbacks are differentiable."""
+    return cast(
+        list[pt.TensorVariable],
+        rewrite_graph(list(f), include=(), custom_rewrite=in2out(prod_to_no_zero_prod), clone=True),
+    )
 
 
 def make_jacobian(

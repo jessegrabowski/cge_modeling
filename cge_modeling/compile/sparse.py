@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
 import pytensor.tensor as pt
@@ -11,7 +11,11 @@ from pytensor.compile.mode import Mode
 from pytensor.graph.replace import vectorize_graph
 from scipy.sparse.linalg import spsolve
 
-from cge_modeling.compile.pytensor_tools import compile_with_packed_inputs, pushforward
+from cge_modeling.compile.pytensor_tools import (
+    compile_with_packed_inputs,
+    pullback_vector,
+    pushforward,
+)
 from cge_modeling.sparsity import jacobian_sparsity_vjp
 
 
@@ -37,6 +41,29 @@ def color_jacobian_columns(pattern: np.ndarray) -> np.ndarray:
     rows, columns = np.nonzero(pattern)
     return _greedy_distance2_coloring(
         side=columns, other=rows, n_side=pattern.shape[1], n_other=pattern.shape[0]
+    )
+
+
+def color_jacobian_rows(pattern: np.ndarray) -> np.ndarray:
+    """
+    Color the rows of a Jacobian sparsity pattern so that no two rows of one color share a nonzero column.
+
+    Rows are colored with the same greedy distance-2 algorithm as :func:`color_jacobian_columns`, with the roles of
+    rows and columns swapped.
+
+    Parameters
+    ----------
+    pattern : ndarray of bool
+        Structural nonzeros of the Jacobian, of shape ``(n_rows, n_columns)``.
+
+    Returns
+    -------
+    colors : ndarray of int
+        Color of each row, numbered from 0.
+    """
+    rows, columns = np.nonzero(pattern)
+    return _greedy_distance2_coloring(
+        side=rows, other=columns, n_side=pattern.shape[0], n_other=pattern.shape[1]
     )
 
 
@@ -120,38 +147,58 @@ class SparseJacobianLayout:
     """
     Where each entry of a compressed Jacobian goes in the CSC form of the full Jacobian.
 
+    A forward-mode compressed Jacobian holds one pushforward per column color, of shape ``(n_colors, n_rows)``. A
+    reverse-mode one holds one pullback per row color, of shape ``(n_colors, n_columns)``.
+
     Attributes
     ----------
     shape : tuple of int
         Shape of the full Jacobian.
+    mode : {"forward", "reverse"}
+        Direction the Jacobian is compressed in.
     indices : ndarray of int
         CSC row indices of the structural nonzeros.
     indptr : ndarray of int
         CSC column pointers.
     gather_colors : ndarray of int
-        For each structural nonzero in CSC order, the color whose pushforward holds its value.
+        For each structural nonzero in CSC order, the row of the compressed Jacobian that holds its value.
+    gather_positions : ndarray of int
+        For each structural nonzero in CSC order, the column of the compressed Jacobian that holds its value: its row
+        in forward mode, its column in reverse mode.
     """
 
     shape: tuple[int, int]
+    mode: Literal["forward", "reverse"]
     indices: np.ndarray
     indptr: np.ndarray
     gather_colors: np.ndarray
+    gather_positions: np.ndarray
 
     @classmethod
-    def from_pattern(cls, pattern: np.ndarray, colors: np.ndarray) -> "SparseJacobianLayout":
+    def from_pattern(
+        cls, pattern: np.ndarray, colors: np.ndarray, *, mode: Literal["forward", "reverse"]
+    ) -> "SparseJacobianLayout":
+        """Build the layout from the sparsity pattern and the column colors (forward) or row colors (reverse)."""
         csc_pattern = sp.csc_matrix(pattern)
         csc_pattern.sort_indices()
+        rows = csc_pattern.indices
         columns = np.repeat(np.arange(pattern.shape[1]), np.diff(csc_pattern.indptr))
+        if mode == "forward":
+            gather_colors, gather_positions = colors[columns], rows
+        else:
+            gather_colors, gather_positions = colors[rows], columns
         return cls(
             shape=pattern.shape,
-            indices=csc_pattern.indices,
+            mode=mode,
+            indices=rows,
             indptr=csc_pattern.indptr,
-            gather_colors=colors[columns],
+            gather_colors=gather_colors,
+            gather_positions=gather_positions,
         )
 
     def assemble(self, compressed: np.ndarray) -> sp.csc_matrix:
-        """Build the CSC Jacobian from ``compressed``, the pushforwards of shape ``(n_colors, n_rows)``."""
-        values = compressed[self.gather_colors, self.indices]
+        """Build the CSC Jacobian from ``compressed``, the forward- or reverse-mode compressed Jacobian."""
+        values = compressed[self.gather_colors, self.gather_positions]
         return sp.csc_matrix((values, self.indices, self.indptr), shape=self.shape)
 
 
@@ -161,7 +208,10 @@ def compressed_jacobian(
     parameters: list[pt.TensorVariable],
 ) -> tuple[pt.TensorVariable, SparseJacobianLayout]:
     """
-    Build the compressed Jacobian of ``system`` with respect to ``variables``, one pushforward per column color.
+    Build the compressed Jacobian of ``system`` with respect to ``variables`` with the fewer of column or row colors.
+
+    With no more column colors than row colors, the Jacobian is compressed in forward mode, one pushforward per column
+    color. Otherwise it is compressed in reverse mode, one pullback per row color.
 
     Parameters
     ----------
@@ -175,7 +225,9 @@ def compressed_jacobian(
     Returns
     -------
     compressed : TensorVariable
-        Graph of shape ``(n_colors, n_rows)`` whose row ``c`` is the Jacobian times the indicator of color ``c``.
+        In forward mode, a graph of shape ``(n_colors, n_rows)`` whose row ``c`` is the Jacobian times the indicator of
+        column color ``c``. In reverse mode, a graph of shape ``(n_colors, n_columns)`` whose row ``c`` is the indicator
+        of row color ``c`` times the Jacobian.
     layout : SparseJacobianLayout
         Map from ``compressed`` to the CSC Jacobian.
     """
@@ -189,16 +241,32 @@ def compressed_jacobian(
     )
     n_parameters = sum(int(np.prod(parameter.type.shape)) for parameter in parameters)
     pattern = np.asarray(pattern_function(np.ones(n_variables), np.ones(n_parameters)), dtype=bool)
-    colors = color_jacobian_columns(pattern)
+    column_colors = color_jacobian_columns(pattern)
+    row_colors = color_jacobian_rows(pattern)
 
-    tangent = pt.vector("tangent", shape=(n_variables,))
-    [jvp] = pushforward([system], variables, pt.unpack(tangent, packed_shapes=shapes))
-    seeds = pt.constant(
-        (colors[None, :] == np.arange(colors.max(initial=-1) + 1)[:, None]).astype(system.dtype)
+    if column_colors.max(initial=-1) <= row_colors.max(initial=-1):
+        tangent = pt.vector("tangent", shape=(n_variables,))
+        [jvp] = pushforward([system], variables, pt.unpack(tangent, packed_shapes=shapes))
+        compressed = vectorize_graph(
+            jvp, replace={tangent: _color_seeds(column_colors, dtype=system.dtype)}
+        )
+        layout = SparseJacobianLayout.from_pattern(pattern, column_colors, mode="forward")
+    else:
+        cotangent = pt.vector("cotangent", shape=(pattern.shape[0],))
+        vjp = pullback_vector(f=system, wrt=variables, cotangent=cotangent)
+        compressed = vectorize_graph(
+            vjp, replace={cotangent: _color_seeds(row_colors, dtype=system.dtype)}
+        )
+        layout = SparseJacobianLayout.from_pattern(pattern, row_colors, mode="reverse")
+
+    return cast(pt.TensorVariable, compressed), layout
+
+
+def _color_seeds(colors: np.ndarray, dtype: str) -> pt.TensorConstant:
+    """Return the indicator vector of each color as the rows of a constant matrix."""
+    return pt.constant(
+        (colors[None, :] == np.arange(colors.max(initial=-1) + 1)[:, None]).astype(dtype)
     )
-    compressed = cast(pt.TensorVariable, vectorize_graph(jvp, replace={tangent: seeds}))
-
-    return compressed, SparseJacobianLayout.from_pattern(pattern, colors)
 
 
 def compile_sparse_system_and_jacobian(

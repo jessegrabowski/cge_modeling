@@ -1,8 +1,17 @@
 import numpy as np
+import pytensor
+import pytensor.tensor as pt
 import pytest
 
 from cge_modeling.base.utilities import variable_dict_to_flat_array
-from cge_modeling.compile.sparse import SparseJacobianLayout, color_jacobian_columns
+from cge_modeling.compile.sparse import (
+    SparseJacobianLayout,
+    color_jacobian_columns,
+    color_jacobian_rows,
+    compile_sparse_path_tangent,
+    compile_sparse_system_and_jacobian,
+    compressed_jacobian,
+)
 from tests.utilities.models import (
     build_model_1,
     build_model_2,
@@ -46,16 +55,71 @@ def test_coloring_never_shares_a_color_within_a_row_of_a_pattern_with_one_dense_
         assert len(set(colors[row])) == row.sum()
 
 
-def test_layout_assembles_the_jacobian_from_its_compressed_columns():
+def test_row_coloring_of_a_pattern_with_one_dense_row_never_shares_a_color_within_a_column():
+    rng = np.random.default_rng(0)
+    pattern = rng.uniform(size=(200, 200)) < 0.01
+    pattern[0, :150] = True
+
+    colors = color_jacobian_rows(pattern)
+
+    for column in pattern.T:
+        assert len(set(colors[column])) == column.sum()
+    assert colors.max() + 1 < color_jacobian_columns(pattern).max() + 1
+
+
+@pytest.mark.parametrize("mode", ["forward", "reverse"])
+def test_layout_assembles_the_jacobian_from_its_compressed_form(mode):
     rng = np.random.default_rng(0)
     pattern = rng.uniform(size=(12, 15)) < 0.2
     jacobian = np.where(pattern, rng.normal(size=pattern.shape), 0.0)
-    colors = color_jacobian_columns(pattern)
+    colors = color_jacobian_columns(pattern) if mode == "forward" else color_jacobian_rows(pattern)
     seeds = (colors[None, :] == np.arange(colors.max() + 1)[:, None]).astype(float)
+    compressed = seeds @ jacobian.T if mode == "forward" else seeds @ jacobian
 
-    assembled = SparseJacobianLayout.from_pattern(pattern, colors).assemble(seeds @ jacobian.T)
+    assembled = SparseJacobianLayout.from_pattern(pattern, colors, mode=mode).assemble(compressed)
 
     np.testing.assert_array_equal(assembled.toarray(), jacobian)
+
+
+def residuals_with_one_dense_row(X, y, a, b):
+    return pt.concatenate(
+        [(X**2 * a).ravel() - 1, (y * b)[:4] - 2, (pt.prod(X) + (y * b).sum())[None]]
+    )
+
+
+def test_reverse_mode_system_and_path_tangent_match_the_dense_ones_for_matrix_and_vector_variables():
+    X, a = pt.matrix("X", shape=(3, 4)), pt.matrix("a", shape=(3, 4))
+    y, b = pt.vector("y", shape=(5,)), pt.vector("b", shape=(5,))
+    system = residuals_with_one_dense_row(X, y, a, b)
+    x_flat, theta_flat = pt.vector("x", shape=(17,)), pt.vector("theta", shape=(17,))
+    dense_system = residuals_with_one_dense_row(
+        x_flat[:12].reshape((3, 4)), x_flat[12:], theta_flat[:12].reshape((3, 4)), theta_flat[12:]
+    )
+    x, theta, theta_step = np.random.default_rng(0).uniform(0.5, 1.5, size=(3, 17))
+
+    compressed, layout = compressed_jacobian(system, [X, y], [a, b])
+    residual, jacobian = compile_sparse_system_and_jacobian(
+        system, [X, y], [a, b], compressed=compressed, layout=layout
+    )(x, theta)
+    x_step = compile_sparse_path_tangent(
+        system,
+        [X, y],
+        [a, b],
+        compressed=compressed,
+        layout=layout,
+    )(x, theta, theta_step)
+    dense_jacobian, parameter_jacobian = pytensor.function(
+        [x_flat, theta_flat], pt.jacobian(dense_system, [x_flat, theta_flat])
+    )(x, theta)
+
+    assert layout.mode == "reverse"
+    np.testing.assert_allclose(
+        residual, pytensor.function([x_flat, theta_flat], dense_system)(x, theta)
+    )
+    np.testing.assert_allclose(jacobian.toarray(), dense_jacobian, rtol=1e-12)
+    np.testing.assert_allclose(
+        x_step, -np.linalg.solve(dense_jacobian, parameter_jacobian @ theta_step)
+    )
 
 
 @pytest.mark.parametrize(
