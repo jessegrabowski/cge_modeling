@@ -13,6 +13,7 @@ from scipy.optimize import OptimizeResult
 from cge_modeling import model as cm
 from cge_modeling.base.cge import CGEModel, _judge_equilibrium, _parse_compile_kwarg
 from cge_modeling.base.utilities import flat_array_to_variable_dict, variable_dict_to_flat_array
+from cge_modeling.compile.cache import clear_compile_cache, compile_cache_info
 from cge_modeling.tools.output_tools import datatree_to_value_dict
 from tests.utilities.models import (
     build_model_1,
@@ -949,3 +950,20 @@ def test_root_solve_with_a_bare_progressbar_draws_the_shared_progress_table(caps
     output = capsys.readouterr().err
     assert "Finding Roots" in output
     assert "Step" in output
+
+
+@pytest.mark.parametrize("use_sparse_matrices", [False, True], ids=["dense", "sparse"])
+def test_compiling_a_rebuilt_model_reuses_every_compiled_function(use_sparse_matrices):
+    clear_compile_cache()
+    build_model_1().compile(
+        functions_to_compile=["root", "path"], use_sparse_matrices=use_sparse_matrices
+    )
+    cold = compile_cache_info()
+    build_model_1().compile(
+        functions_to_compile=["root", "path"], use_sparse_matrices=use_sparse_matrices
+    )
+    rebuilt = compile_cache_info()
+
+    assert cold.misses > 0
+    assert rebuilt.hits - cold.hits == cold.misses
+    assert rebuilt.misses == cold.misses

@@ -16,6 +16,8 @@ from pytensor.graph.rewriting.basic import in2out
 from pytensor.tensor.math import Prod
 from pytensor.tensor.rewriting.basic import register_stabilize
 
+from cge_modeling.compile.cache import compile_pytensor_function
+
 _log = logging.getLogger(__name__)
 
 
@@ -105,7 +107,7 @@ def compile_with_packed_inputs(
     mode: str or Mode, optional
         PyTensor compile mode.
     on_unused_input: str
-        Passed to :func:`pytensor.function`. Defaults to ``"raise"``.
+        Passed to :func:`~cge_modeling.compile.cache.compile_pytensor_function`. Defaults to ``"raise"``.
 
     Returns
     -------
@@ -131,7 +133,7 @@ def compile_with_packed_inputs(
 
     packed_outputs = graph_replace(outputs, replacements, strict=False)
 
-    return pytensor.function(
+    return compile_pytensor_function(
         inputs=function_inputs,
         outputs=packed_outputs,
         mode=mode,

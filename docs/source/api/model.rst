@@ -19,3 +19,15 @@ Model components
     Variable
     Parameter
     Equation
+
+Compile cache
+-------------
+
+.. currentmodule:: cge_modeling.compile.cache
+
+.. autosummary::
+    :toctree: generated/
+
+    compile_pytensor_function
+    clear_compile_cache
+    compile_cache_info

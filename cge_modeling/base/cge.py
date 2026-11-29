@@ -73,6 +73,14 @@ from cge_modeling.tools.progress import (
 _log = logging.getLogger(__name__)
 
 
+@ft.lru_cache
+def _compile_mode(mode: str | Mode | None) -> Mode:
+    """Return one Mode object per ``mode``, so the compile cache, which compares modes by identity, can hit."""
+    # TODO: 'inplace_elemwise_optimizer' was triggering an infinite loop during graph rewrites, but that's probably
+    #  a bug in PyTensor. Remove this once the bug is fixed.
+    return get_mode(mode).excluding("inplace_elemwise_optimizer")
+
+
 def _parse_compile_kwarg(
     functions_to_compile: CompiledFunctions
     | Sequence[CompiledFunctions]
@@ -586,9 +594,7 @@ class CGEModel:
 
         compile_list = list(_parse_compile_kwarg(functions_to_compile) or [])
 
-        # TODO: 'inplace_elemwise_optimizer' was triggering an infinite loop during graph rewrites, but that's probably
-        #  a bug in PyTensor. Remove this once the bug is fixed.
-        compile_mode = get_mode(mode).excluding("inplace_elemwise_optimizer")
+        compile_mode = _compile_mode(mode)
 
         (
             self.f_system,
