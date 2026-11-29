@@ -336,3 +336,15 @@ def test_plot_lines_passes_figure_keywords_to_the_figure(cge_model):
 
     assert fig.get_facecolor() == (1.0, 0.0, 0.0, 1.0)
     np.testing.assert_allclose(fig.get_size_inches(), [4, 3])
+
+
+@pytest.mark.usefixtures("auto_close_all_figures")
+@pytest.mark.parametrize("plot_path", [True, False])
+def test_plot_lines_titles_panels_from_rename_dict(cge_model, plot_path):
+    model, _, idata = cge_model
+
+    fig = plot_lines(
+        idata, model, var_names=["Y", "C"], rename_dict={"Y": "Output"}, plot_path=plot_path
+    )
+
+    assert [axis.get_title() for axis in fig.axes] == ["Output", "C"]

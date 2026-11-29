@@ -182,7 +182,7 @@ def plot_lines(
 
     for idx, var in enumerate(var_names):
         axis = fig.add_subplot(gs[plot_locs[idx]])
-        axis.set(title=rename_dict.get(var, var), xlabel=None)
+        axis.set(xlabel=None)
 
         if plot_path:
             data = idata["path"]["variables"].dataset[var]
@@ -222,6 +222,7 @@ def plot_lines(
                 s=100,
             )
 
+        axis.set(title=rename_dict.get(var, var))
         for spine in axis.spines.values():
             spine.set_visible(False)
         axis.grid(ls="--", lw=0.5)
