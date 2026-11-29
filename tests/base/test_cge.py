@@ -204,7 +204,7 @@ def test_root_success_reflects_equilibrium_residuals_when_hybr_stops_at_one():
         calibrated_data, final_delta_pct={"L_s": 0.1}, n_path_steps=20, progressbar=False
     )
 
-    assert result["optim_res"].success
+    assert result["optimizer_result"].converged
 
 
 @pytest.mark.parametrize(
@@ -272,7 +272,7 @@ def test_simulate_with_scan_path_reports_no_nans(caplog):
     with caplog.at_level(logging.WARNING, logger="cge_modeling"):
         res = mod.simulate(initial_state, final_delta_pct={"L_s": 0.5}, n_path_steps=100)
 
-    assert res["optim_res"].success
+    assert res["optimizer_result"].converged
     assert "NaNs were encountered" not in caplog.text
 
 
@@ -320,8 +320,15 @@ def test_solve_every_puts_the_path_back_on_the_equilibrium_at_each_checkpoint(us
         ({}, lambda result: result["optimizer"]),
         ({"use_optimizer": False, "solve_every": 25}, lambda result: result["path"]),
         ({"use_path_approximation": False}, lambda result: result),
+        ({"use_optimizer": False, "solve_every": 25}, lambda result: result),
     ],
-    ids=["result", "optimizer_group", "solved_path_group", "optimizer_only_result"],
+    ids=[
+        "result",
+        "optimizer_group",
+        "solved_path_group",
+        "optimizer_only_result",
+        "solved_path_only_result",
+    ],
 )
 def test_simulate_continues_from_an_earlier_simulation(first_run, select_start):
     mod = load_and_cache_model(1, functions_to_compile=("path", "root"))
@@ -414,7 +421,7 @@ def test_solve_every_leaves_the_last_step_to_the_optimizer_when_it_runs():
         plain["path"]["variables"].to_dataset(inherit=False),
         rtol=1e-12,
     )
-    assert checked["optim_res"].success
+    assert checked["optimizer_result"].converged
 
 
 def test_solve_every_stores_the_parameters_each_checkpoint_was_solved_at():

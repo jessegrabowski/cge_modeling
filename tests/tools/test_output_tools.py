@@ -1,10 +1,18 @@
 import numpy as np
 import pytest
+import scipy.sparse as sp
 import xarray as xr
 
 from IPython.display import Latex
+from scipy.optimize import OptimizeResult
+from scipy.sparse.linalg import aslinearoperator
 
-from cge_modeling.tools.output_tools import datatree_to_value_dict, index_by_parameter, make_table
+from cge_modeling.tools.output_tools import (
+    datatree_to_value_dict,
+    index_by_parameter,
+    make_table,
+    optimizer_result_to_dataset,
+)
 
 
 def test_datatree_to_value_dict_merges_variables_and_parameters():
@@ -116,3 +124,57 @@ def test_make_table_puts_subheadings_in_a_second_header_row():
 def test_make_table_rejects_columns_it_cannot_lay_out(columns, column_widths, message):
     with pytest.raises(ValueError, match=message):
         make_table(columns, column_widths=column_widths)
+
+
+def test_optimizer_result_to_dataset_labels_root_finder_arrays_by_variable_and_equation():
+    result = OptimizeResult(
+        x=np.array([1.0, 2.0]),
+        fun=np.array([0.0, 1e-9, 2e-9]),
+        jac=np.ones((3, 2)),
+        fjac=np.eye(2),
+        success=True,
+        message="The solution converged.",
+        nfev=4,
+        hess_inv=None,
+    )
+
+    dataset = optimizer_result_to_dataset(
+        result, variable_names=["a", "b"], equation_names=["e1", "e2", "e3"]
+    )
+
+    assert dataset["x"].dims == ("unpacked_variable",)
+    assert dataset["fun"].dims == ("unpacked_equation",)
+    assert dataset["jac"].dims == ("unpacked_equation", "unpacked_variable")
+    assert dataset["fjac"].dims == ("fjac_dim_0", "fjac_dim_1")
+    assert dataset["fun"].sel(unpacked_equation="e3") == 2e-9
+    assert dataset["converged"].item() is True
+    assert dataset["message"].item() == "The solution converged."
+    assert dataset["nfev"].item() == 4
+    assert "success" not in dataset
+    assert "hess_inv" not in dataset
+
+
+def test_optimizer_result_to_dataset_keeps_a_minimizer_gradient_and_drops_a_sparse_jacobian():
+    names = {"variable_names": ["a", "b"], "equation_names": ["e1", "e2"]}
+
+    minimized = optimizer_result_to_dataset(
+        OptimizeResult(fun=0.5, jac=np.array([0.1, 0.2])), **names
+    )
+    sparse_root = optimizer_result_to_dataset(OptimizeResult(jac=sp.eye(2, format="csc")), **names)
+
+    assert minimized["fun"].dims == ()
+    assert minimized["jac"].dims == ("unpacked_variable",)
+    assert "jac" not in sparse_root
+
+
+def test_optimizer_result_to_dataset_densifies_an_inverse_hessian_operator():
+    inverse_hessian = np.array([[2.0, 0.5], [0.5, 1.0]])
+
+    dataset = optimizer_result_to_dataset(
+        OptimizeResult(hess_inv=aslinearoperator(inverse_hessian)),
+        variable_names=["a", "b"],
+        equation_names=["e1", "e2"],
+    )
+
+    assert dataset["hess_inv"].dims == ("unpacked_variable", "unpacked_variable_aux")
+    np.testing.assert_allclose(dataset["hess_inv"], inverse_hessian)

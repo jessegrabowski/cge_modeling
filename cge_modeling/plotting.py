@@ -81,7 +81,7 @@ def _panel_axes(
 
 
 def plot_lines(
-    idata: dict[str, xr.DataTree],
+    idata: xr.DataTree,
     mod: CGEModel,
     n_cols: int = 5,
     var_names: list[str] | None = None,
@@ -98,7 +98,7 @@ def plot_lines(
 
     Parameters
     ----------
-    idata : dict of str to xr.DataTree
+    idata : xr.DataTree
         The result of :meth:`~cge_modeling.base.cge.CGEModel.simulate`, with a ``"path"`` group, an
         ``"optimizer"`` group, or both.
     mod : CGEModel
@@ -253,7 +253,7 @@ def plot_lines(
 
 
 def plot_areas(
-    idata: dict[str, xr.DataTree],
+    idata: xr.DataTree,
     initial_values: dict[str, np.ndarray],
     mod: CGEModel,
     var_names: str | list[str],
@@ -270,7 +270,7 @@ def plot_areas(
 
     Parameters
     ----------
-    idata : dict of str to xr.DataTree
+    idata : xr.DataTree
         The result of :meth:`~cge_modeling.base.cge.CGEModel.simulate`. The final values come from its
         ``"optimizer"`` group if it has one, and from its ``"path"`` group otherwise.
     initial_values : dict of str to ndarray
@@ -520,7 +520,7 @@ def plot_bar(
 
     Parameters
     ----------
-    idata : dict of str to xr.DataTree
+    idata : xr.DataTree
         The result of :meth:`~cge_modeling.base.cge.CGEModel.simulate`.
     mod : CGEModel
         The model that produced ``idata``.

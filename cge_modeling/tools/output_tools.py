@@ -8,9 +8,12 @@ from copy import deepcopy
 from typing import Any
 
 import numpy as np
+import scipy.sparse as sp
 import xarray as xr
 
 from IPython.display import HTML, Latex, display
+from scipy.optimize import OptimizeResult
+from scipy.sparse.linalg import LinearOperator
 
 from cge_modeling.base.primitives import ModelObject
 from cge_modeling.base.utilities import flat_array_to_variable_dict
@@ -471,6 +474,61 @@ def list_of_array_to_idata(list_of_arrays: list, cge_model):
     ds_params = xr.Dataset(xr_param_dict, coords=coords)
 
     return xr.DataTree.from_dict({"variables": ds_vars, "parameters": ds_params})
+
+
+def optimizer_result_to_dataset(
+    result: OptimizeResult, variable_names: Sequence[str], equation_names: Sequence[str]
+) -> xr.Dataset:
+    """
+    Convert an optimizer result to a dataset, with its arrays labeled by unpacked variable and equation names.
+
+    ``success`` is stored as ``converged``. A sparse ``jac`` is left out, because its dense form grows with the square
+    of the model size. Other arrays get one unlabeled dim per axis, named ``<field>_dim_<axis>``.
+
+    Parameters
+    ----------
+    result : OptimizeResult
+        The result of a root finder or minimizer.
+    variable_names : sequence of str
+        Unpacked names of the model's variables, in the order of ``result.x``.
+    equation_names : sequence of str
+        Unpacked names of the model's equations, in the order of the system residuals.
+
+    Returns
+    -------
+    dataset : xr.Dataset
+        One data variable per field of ``result``.
+    """
+    variable_dim, equation_dim = "unpacked_variable", "unpacked_equation"
+    coords = {
+        variable_dim: list(variable_names),
+        f"{variable_dim}_aux": list(variable_names),
+        equation_dim: list(equation_names),
+    }
+    known_dims = {
+        "x": {1: (variable_dim,)},
+        "fun": {0: (), 1: (equation_dim,)},
+        "jac": {1: (variable_dim,), 2: (equation_dim, variable_dim)},
+        "hess_inv": {2: (variable_dim, f"{variable_dim}_aux")},
+    }
+
+    data_vars = {}
+    for field, value in result.items():
+        if value is None or sp.issparse(value):
+            continue
+        if isinstance(value, LinearOperator):
+            value = value @ np.eye(value.shape[1])
+        array = np.asarray(str(value) if field == "message" else value)
+
+        dims = known_dims.get(field, {}).get(array.ndim)
+        if dims is None:
+            dims = tuple(f"{field}_dim_{axis}" for axis in range(array.ndim))
+        data_vars["converged" if field == "success" else field] = (dims, array)
+
+    dataset = xr.Dataset(data_vars)
+    return dataset.assign_coords(
+        {dim: labels for dim, labels in coords.items() if dim in dataset.dims}
+    )
 
 
 def optimizer_result_to_idata(res, theta, initial_values, mod):

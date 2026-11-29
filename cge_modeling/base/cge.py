@@ -64,6 +64,7 @@ from cge_modeling.tools.output_tools import (
     datatree_to_value_dict,
     display_table,
     list_of_array_to_idata,
+    optimizer_result_to_dataset,
     optimizer_result_to_idata,
 )
 from cge_modeling.tools.progress import (
@@ -1624,7 +1625,7 @@ class CGEModel:
         simulation_name: str | None = None,
         verbose: bool = True,
         **optimizer_kwargs,
-    ):
+    ) -> xr.DataTree:
         """
         Simulate a shock: move some parameters from their values in ``initial_state`` to new ones, and solve for the
         equilibrium at the new values.
@@ -1677,10 +1678,11 @@ class CGEModel:
 
         Returns
         -------
-        result : dict
-            ``"path"``, the path as an ``xr.DataTree`` with ``variables`` and ``parameters`` children indexed by
-            ``step``, when the path ran. ``"optimizer"``, the initial and solved states as an
-            ``xr.DataTree``, and ``"optim_res"``, the optimizer's raw result, when the optimizer ran.
+        result : xr.DataTree
+            A ``path`` child when the path ran, with ``variables`` and ``parameters`` children indexed by ``step``.
+            When the optimizer ran, an ``optimizer`` child with the initial and solved states as ``variables`` and
+            ``parameters`` children, and an ``optimizer_result`` child with the optimizer's result as data
+            variables, such as ``converged``, ``message`` and ``fun``.
 
         Examples
         --------
@@ -1768,19 +1770,17 @@ class CGEModel:
             needed.add(optimizer_mode)
         self._compile_missing(needed, compile_kwargs)
 
-        from_tree = isinstance(initial_state, xr.DataTree) or (
-            isinstance(initial_state, dict)
-            and any(isinstance(value, xr.DataTree) for value in initial_state.values())
-        )
+        from_tree = isinstance(initial_state, xr.DataTree)
         x0_var_param: dict[str, Any]
-        if from_tree:
-            if isinstance(initial_state, xr.DataTree):
-                final_group = initial_state
-            else:
-                simulation = cast(dict[str, xr.DataTree], initial_state)
-                final_group = (
-                    simulation["optimizer"] if "optimizer" in simulation else simulation["path"]
-                )
+        if isinstance(initial_state, xr.DataTree):
+            final_group = next(
+                (
+                    initial_state.children[group]
+                    for group in ("optimizer", "path")
+                    if group in initial_state.children
+                ),
+                initial_state,
+            )
             x0_var_param = _final_state(final_group)
         elif isinstance(initial_state, dict):
             x0_var_param = deepcopy(initial_state)
@@ -1830,7 +1830,7 @@ class CGEModel:
             final_param_dict, self.variables, self.parameters
         )
 
-        return_values = {}
+        groups: dict[str, xr.DataTree] = {}
 
         statistics_mode = optimizer_mode if solves_with_optimizer else "root"
         progress = simulation_progress(
@@ -1854,7 +1854,7 @@ class CGEModel:
                         if not (statistics_mode == "root" and key == "use_hess")
                     },
                 )
-                return_values["path"] = idata_path
+                groups["path"] = idata_path
                 final_step = idata_path["variables"].sizes["step"] - 1
                 for group in ("variables", "parameters"):
                     idata_path[group] = idata_path[group].dataset.dropna(dim="step")
@@ -1899,18 +1899,25 @@ class CGEModel:
                     )
 
                 idata_optim = optimizer_result_to_idata(res, theta_simulation, initial_values, self)
-                return_values["optimizer"] = idata_optim
-                return_values["optim_res"] = res
+                groups["optimizer"] = idata_optim
+                groups["optimizer_result"] = xr.DataTree(
+                    dataset=optimizer_result_to_dataset(
+                        result=res,
+                        variable_names=self.unpacked_variable_names,
+                        equation_names=self.unpacked_equation_names,
+                    )
+                )
 
+        result = xr.DataTree.from_dict(groups)
         if save_results:
             write_results(
-                return_values,
+                result,
                 output_path=output_path,
                 filename=simulation_name,
                 overwrite=overwrite,
             )
 
-        return return_values
+        return result
 
     def _compute_deterministics(
         self,
