@@ -7,6 +7,7 @@ Solvers
     :toctree: generated/
 
     sparse_root
+    default_root_solver
 
 Line search presets
 -------------------

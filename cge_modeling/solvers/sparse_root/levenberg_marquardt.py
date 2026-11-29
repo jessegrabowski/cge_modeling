@@ -4,8 +4,6 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import scipy.sparse as sp
 
-from scipy.sparse.linalg import spsolve
-
 from cge_modeling.solvers.sparse_root.base import (
     RootFunction,
     SolverState,
@@ -13,7 +11,7 @@ from cge_modeling.solvers.sparse_root.base import (
     initial_state,
     merit,
 )
-from cge_modeling.solvers.sparse_root.direction import try_linear_solve
+from cge_modeling.solvers.sparse_root.direction import superlu_solve, try_linear_solve
 
 
 @dataclass
@@ -42,7 +40,8 @@ class LevenbergMarquardt:
     max_reject : int, optional
         Maximum consecutive rejected steps before reporting failure. Defaults to 50.
     linear_solver : callable, optional
-        Sparse linear solver called as ``linear_solver(A, b)``. Defaults to :func:`scipy.sparse.linalg.spsolve`.
+        Sparse linear solver called as ``linear_solver(A, b)``. Defaults to SuperLU through
+        :func:`scipy.sparse.linalg.spsolve`.
 
     Examples
     --------
@@ -74,7 +73,7 @@ class LevenbergMarquardt:
     min_lam: float = 1e-15
     max_lam: float = 1e15
     max_reject: int = 50
-    linear_solver: Callable = field(default_factory=lambda: spsolve)
+    linear_solver: Callable = field(default_factory=lambda: superlu_solve)
 
     _lam: float = field(init=False, repr=False, default=0.0)
 

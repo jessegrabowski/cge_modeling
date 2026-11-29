@@ -1,8 +1,22 @@
+import sys
+
 import numpy as np
+import pytensor
+import pytensor.tensor as pt
 import pytest
+import scipy.sparse as sp
 
 from cge_modeling.base.utilities import variable_dict_to_flat_array
-from cge_modeling.compile.sparse import SparseJacobianLayout, color_jacobian_columns
+from cge_modeling.compile.sparse import (
+    SparseJacobianLayout,
+    color_jacobian_columns,
+    color_jacobian_rows,
+    compile_sparse_path_tangent,
+    compile_sparse_system_and_jacobian,
+    compressed_jacobian,
+    sparse_linear_solver,
+)
+from cge_modeling.solvers.sparse_root import NewtonDirection
 from tests.utilities.models import (
     build_model_1,
     build_model_2,
@@ -35,16 +49,83 @@ def test_coloring_never_shares_a_color_within_a_row_of_a_tridiagonal_pattern():
     assert colors.max() + 1 == 3
 
 
-def test_layout_assembles_the_jacobian_from_its_compressed_columns():
+def test_coloring_never_shares_a_color_within_a_row_of_a_pattern_with_one_dense_row():
+    rng = np.random.default_rng(0)
+    pattern = rng.uniform(size=(200, 200)) < 0.01
+    pattern[0, :150] = True
+
+    colors = color_jacobian_columns(pattern)
+
+    for row in pattern:
+        assert len(set(colors[row])) == row.sum()
+
+
+def test_row_coloring_of_a_pattern_with_one_dense_row_never_shares_a_color_within_a_column():
+    rng = np.random.default_rng(0)
+    pattern = rng.uniform(size=(200, 200)) < 0.01
+    pattern[0, :150] = True
+
+    colors = color_jacobian_rows(pattern)
+
+    for column in pattern.T:
+        assert len(set(colors[column])) == column.sum()
+    assert colors.max() + 1 < color_jacobian_columns(pattern).max() + 1
+
+
+@pytest.mark.parametrize("mode", ["forward", "reverse"])
+def test_layout_assembles_the_jacobian_from_its_compressed_form(mode):
     rng = np.random.default_rng(0)
     pattern = rng.uniform(size=(12, 15)) < 0.2
     jacobian = np.where(pattern, rng.normal(size=pattern.shape), 0.0)
-    colors = color_jacobian_columns(pattern)
+    colors = color_jacobian_columns(pattern) if mode == "forward" else color_jacobian_rows(pattern)
     seeds = (colors[None, :] == np.arange(colors.max() + 1)[:, None]).astype(float)
+    compressed = seeds @ jacobian.T if mode == "forward" else seeds @ jacobian
 
-    assembled = SparseJacobianLayout.from_pattern(pattern, colors).assemble(seeds @ jacobian.T)
+    assembled = SparseJacobianLayout.from_pattern(pattern, colors, mode=mode).assemble(compressed)
 
     np.testing.assert_array_equal(assembled.toarray(), jacobian)
+
+
+def residuals_with_one_dense_row(X, y, a, b):
+    return pt.concatenate(
+        [(X**2 * a).ravel() - 1, (y * b)[:4] - 2, (pt.prod(X) + (y * b).sum())[None]]
+    )
+
+
+def test_reverse_mode_system_and_path_tangent_match_the_dense_ones_for_matrix_and_vector_variables():
+    X, a = pt.matrix("X", shape=(3, 4)), pt.matrix("a", shape=(3, 4))
+    y, b = pt.vector("y", shape=(5,)), pt.vector("b", shape=(5,))
+    system = residuals_with_one_dense_row(X, y, a, b)
+    x_flat, theta_flat = pt.vector("x", shape=(17,)), pt.vector("theta", shape=(17,))
+    dense_system = residuals_with_one_dense_row(
+        x_flat[:12].reshape((3, 4)), x_flat[12:], theta_flat[:12].reshape((3, 4)), theta_flat[12:]
+    )
+    x, theta, theta_step = np.random.default_rng(0).uniform(0.5, 1.5, size=(3, 17))
+
+    compressed, layout = compressed_jacobian(system, [X, y], [a, b])
+    residual, jacobian = compile_sparse_system_and_jacobian(
+        system, [X, y], [a, b], compressed=compressed, layout=layout
+    )(x, theta)
+    x_step = compile_sparse_path_tangent(
+        system,
+        [X, y],
+        [a, b],
+        compressed=compressed,
+        layout=layout,
+        linear_solver=sparse_linear_solver("superlu"),
+    )(x, theta, theta_step)
+    dense_jacobian, parameter_jacobian = pytensor.function(
+        [x_flat, theta_flat], pt.jacobian(dense_system, [x_flat, theta_flat])
+    )(x, theta)
+
+    assert layout.mode == "reverse"
+    np.testing.assert_allclose(
+        residual, pytensor.function([x_flat, theta_flat], dense_system)(x, theta)
+    )
+    np.testing.assert_allclose(jacobian.toarray(), dense_jacobian, rtol=1e-12)
+    np.testing.assert_allclose(
+        x_step, -np.linalg.solve(dense_jacobian, parameter_jacobian @ theta_step)
+    )
 
 
 @pytest.mark.parametrize(
@@ -110,6 +191,91 @@ def test_sparse_matrices_reject_the_scan_path():
             use_scan_path=True,
             use_sparse_matrices=True,
         )
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"use_sparse_matrices": True, "sparse_solver": "pardiso"}, "Unknown sparse_solver"),
+        ({"use_sparse_matrices": False, "sparse_solver": "pardiso"}, "Unknown sparse_solver"),
+        ({"use_sparse_matrices": False, "sparse_solver": "umfpack"}, "use_sparse_matrices=True"),
+    ],
+    ids=["unknown_solver", "unknown_solver_with_dense_matrices", "umfpack_with_dense_matrices"],
+)
+def test_compile_rejects_an_invalid_sparse_solver(options, message):
+    with pytest.raises(ValueError, match=message):
+        build_model_1().compile(functions_to_compile=["root", "path"], **options)
+
+
+def test_umfpack_without_scikit_umfpack_names_the_install(monkeypatch):
+    monkeypatch.setitem(sys.modules, "scikits.umfpack", None)
+
+    with pytest.raises(ImportError, match="conda install -c conda-forge scikit-umfpack"):
+        build_model_1().compile(
+            functions_to_compile=["root", "path"], use_sparse_matrices=True, sparse_solver="umfpack"
+        )
+
+
+def test_umfpack_solve_of_a_singular_jacobian_falls_back_to_the_gradient():
+    pytest.importorskip("scikits.umfpack")
+    jac = sp.csc_matrix([[1.0, 2.0], [2.0, 4.0]])
+    res = np.array([1.0, 2.0])
+
+    proposal = NewtonDirection(linear_solver=sparse_linear_solver("umfpack")).compute(
+        np.zeros(2), res, jac
+    )
+
+    assert proposal.kind == "gradient_fallback"
+    np.testing.assert_allclose(proposal.direction, -(jac.T @ res))
+
+
+def test_umfpack_solve_matches_a_dense_solve():
+    pytest.importorskip("scikits.umfpack")
+    rng = np.random.default_rng(0)
+    matrix = (
+        sp.random(30, 30, density=0.1, random_state=rng, format="csc")
+        + sp.eye(30, format="csc") * 5
+    )
+    rhs = rng.normal(size=30)
+
+    solution = sparse_linear_solver("umfpack")(matrix.tocsc(), rhs)
+
+    np.testing.assert_allclose(solution, np.linalg.solve(matrix.toarray(), rhs))
+
+
+def test_umfpack_solves_every_linear_system_of_the_root_and_the_path(monkeypatch):
+    umfpack = pytest.importorskip("scikits.umfpack")
+    umfpack_spsolve = umfpack.spsolve
+    calls = []
+
+    def counting_spsolve(matrix, rhs):
+        calls.append(matrix.shape)
+        return umfpack_spsolve(matrix, rhs)
+
+    monkeypatch.setattr(umfpack, "spsolve", counting_spsolve)
+    model = build_model_1().compile(
+        functions_to_compile=["root", "path"],
+        step_method="rk4",
+        use_sparse_matrices=True,
+        sparse_solver="umfpack",
+    )
+    initial_state = calibrate_model_1(**model_1_data)
+
+    root_result = model.simulate(
+        initial_state, final_delta_pct={"L_s": 1.2}, use_path_approximation=False, progressbar=False
+    )
+    root_calls = len(calls)
+    model.simulate(
+        initial_state,
+        final_delta_pct={"L_s": 1.2},
+        n_path_steps=10,
+        use_optimizer=False,
+        progressbar=False,
+    )
+
+    assert root_result["optim_res"].success
+    assert root_calls == root_result["optim_res"].nit
+    assert len(calls) - root_calls == 4 * 10
 
 
 @pytest.mark.parametrize("method", ["lm", "hybr"])

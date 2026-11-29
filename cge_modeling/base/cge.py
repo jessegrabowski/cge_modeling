@@ -49,8 +49,14 @@ from cge_modeling.base.utilities import (
     unpack_equation_name,
     variable_dict_to_flat_array,
 )
-from cge_modeling.compile.constants import DEFAULT_STEP_METHOD, CompiledFunctions, StepMethod
-from cge_modeling.solvers.sparse_root import sparse_root
+from cge_modeling.compile.constants import (
+    DEFAULT_STEP_METHOD,
+    CompiledFunctions,
+    SparseSolver,
+    StepMethod,
+)
+from cge_modeling.compile.sparse import sparse_linear_solver
+from cge_modeling.solvers.sparse_root import default_root_solver, sparse_root
 from cge_modeling.tools.latex import equation_to_latex
 from cge_modeling.tools.output_tools import (
     datatree_to_value_dict,
@@ -515,6 +521,7 @@ class CGEModel:
         step_method: StepMethod = DEFAULT_STEP_METHOD,
         use_scan_path: bool = False,
         use_sparse_matrices: bool = False,
+        sparse_solver: SparseSolver = "superlu",
         vectorize_jacobian: bool = True,
     ) -> "CGEModel":
         """
@@ -536,6 +543,11 @@ class CGEModel:
             Build the path as a single scan graph. Default is False.
         use_sparse_matrices : bool, optional
             Build the Jacobian as a sparse matrix and find roots with ``sparse_root``. Default is False.
+        sparse_solver : {"superlu", "umfpack"}, optional
+            Direct solver for the sparse linear systems of the path and of ``sparse_root``'s default Newton
+            direction. ``"superlu"`` ships with SciPy. ``"umfpack"`` needs the optional ``scikit-umfpack`` package
+            and usually factors large CGE Jacobians faster, with less fill-in. Only ``"superlu"`` is allowed when
+            ``use_sparse_matrices`` is False. Default is ``"superlu"``.
         vectorize_jacobian : bool, optional
             Build the dense Jacobian of the system with one batched backward pass over all equations, instead of a
             scan over them one at a time. The batched pass is several times faster, but holds one copy of every
@@ -592,6 +604,7 @@ class CGEModel:
             functions_to_compile=compile_list,
             step_method=step_method,
             vectorize_jacobian=vectorize_jacobian,
+            sparse_solver=sparse_solver,
             mode=compile_mode,
             use_scan_path=use_scan_path,
             use_sparse_matrices=use_sparse_matrices,
@@ -602,6 +615,7 @@ class CGEModel:
             "step_method": step_method,
             "use_scan_path": use_scan_path,
             "use_sparse_matrices": use_sparse_matrices,
+            "sparse_solver": sparse_solver,
             "vectorize_jacobian": vectorize_jacobian,
         }
         self.mode = compile_mode
@@ -1301,6 +1315,9 @@ class CGEModel:
                     "This model was compiled with use_sparse_matrices=True, so roots are found by sparse_root. "
                     "Pass a sparse_root strategy as `solver=` instead of `method=`."
                 )
+            if "solver" not in optimizer_kwargs:
+                linear_solver = sparse_linear_solver(self._compile_settings["sparse_solver"])
+                optimizer_kwargs["solver"] = default_root_solver(linear_solver=linear_solver)
             res = sparse_root(
                 self.f_sparse_system_and_jac,
                 x0,

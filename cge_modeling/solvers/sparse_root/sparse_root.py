@@ -19,6 +19,7 @@ from cge_modeling.solvers.sparse_root.base import (
     default_failure_message,
     validate_fused_fun,
 )
+from cge_modeling.solvers.sparse_root.direction import LinearSolver, NewtonDirection, superlu_solve
 from cge_modeling.solvers.sparse_root.line_search import newton_armijo
 from cge_modeling.tools.progress import ROOT_STATISTICS, simulation_progress
 
@@ -123,6 +124,47 @@ def sparse_root(
     )
 
 
+def default_root_solver(
+    linear_solver: LinearSolver = superlu_solve,
+) -> RootSolver:
+    """
+    Return the strategy :func:`sparse_root` uses when ``solver`` is None.
+
+    Parameters
+    ----------
+    linear_solver : callable, optional
+        Sparse direct solver for the Newton step, called as ``linear_solver(A, b)``. Defaults to SuperLU.
+
+    Returns
+    -------
+    solver : RootSolver
+        Newton directions with Armijo backtracking.
+
+    Examples
+    --------
+    Solve with the default strategy, factoring each Newton step with SuperLU directly:
+
+    .. code-block:: python
+
+        import numpy as np
+        import scipy.sparse as sp
+
+        from scipy.sparse.linalg import splu
+
+        from cge_modeling.solvers.sparse_root import default_root_solver, sparse_root
+
+
+        def fun(x):
+            return x**2 - np.array([1.0, 4.0]), sp.diags(2 * x, format="csc")
+
+
+        solver = default_root_solver(linear_solver=lambda A, b: splu(A).solve(b))
+        result = sparse_root(fun, np.array([2.0, 3.0]), solver=solver, progressbar=False)
+        print(result.x)
+    """
+    return newton_armijo(direction=NewtonDirection(linear_solver=linear_solver))
+
+
 def _run_sparse_root(
     fun: RootFunction,
     x0: np.ndarray,
@@ -137,7 +179,7 @@ def _run_sparse_root(
 ) -> OptimizeResult:
     """Run :func:`sparse_root` without validating ``fun``, for callers whose ``fun`` is known to be well formed."""
     if solver is None:
-        solver = newton_armijo()
+        solver = default_root_solver()
     if tol is None:
         tol = DEFAULT_TOL
     if maxiter is None:

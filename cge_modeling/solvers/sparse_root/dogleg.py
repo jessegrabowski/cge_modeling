@@ -4,8 +4,6 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import scipy.sparse as sp
 
-from scipy.sparse.linalg import spsolve
-
 from cge_modeling.solvers.sparse_root.base import (
     TRUST_REGION_BOUNDARY_FRACTION,
     TRUST_REGION_GROW_RHO,
@@ -15,7 +13,7 @@ from cge_modeling.solvers.sparse_root.base import (
     initial_state,
     merit,
 )
-from cge_modeling.solvers.sparse_root.direction import try_linear_solve
+from cge_modeling.solvers.sparse_root.direction import superlu_solve, try_linear_solve
 
 ZERO_CURVATURE_TOL = 1e-30
 
@@ -45,7 +43,7 @@ class SparseDogleg:
         Maximum consecutive rejected steps before reporting failure. Defaults to 50.
     linear_solver : callable, optional
         Sparse linear solver for the Newton step, called as ``linear_solver(A, b)``. None uses
-        :func:`scipy.sparse.linalg.spsolve`. Defaults to None.
+        SuperLU through :func:`scipy.sparse.linalg.spsolve`. Defaults to None.
 
     Examples
     --------
@@ -132,7 +130,7 @@ class SparseDogleg:
 
         # Only the radius changes between rejections, so this must stay outside the loop: inside, it costs a
         # factorization per rejected trial. A flat model short circuits before the solve, so the count is derived.
-        geometry = _dogleg_geometry(jac, res, grad, self.linear_solver or spsolve)
+        geometry = _dogleg_geometry(jac, res, grad, self.linear_solver or superlu_solve)
         nsolve = int(geometry.curvature >= ZERO_CURVATURE_TOL)
 
         for n_rejected in range(self.max_reject):

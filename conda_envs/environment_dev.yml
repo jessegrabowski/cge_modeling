@@ -3,6 +3,7 @@ channels:
 - conda-forge
 - nodefaults
 dependencies:
+- scikit-umfpack <1
 - python 3.12.*
 - python >=3.12
 - numpy <3
