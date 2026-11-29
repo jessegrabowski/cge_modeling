@@ -20,6 +20,14 @@ from scipy.sparse.linalg import (
 
 from cge_modeling.solvers.sparse_root.base import DEFAULT_TOL, check_step_convergence
 
+LinearSolver = Callable[[sp.spmatrix, np.ndarray], np.ndarray]
+
+
+def superlu_solve(matrix: sp.spmatrix, rhs: np.ndarray) -> np.ndarray:
+    """Solve ``matrix @ x = rhs`` with SuperLU, even when UMFPACK is installed."""
+    return np.asarray(spsolve(matrix, rhs, use_umfpack=False))
+
+
 _KRYLOV_METHODS = {
     "gmres": gmres,
     "bicgstab": bicgstab,
@@ -69,7 +77,8 @@ class NewtonDirection:
     Parameters
     ----------
     linear_solver : callable, optional
-        Sparse linear solver called as ``linear_solver(A, b)``. None uses :func:`scipy.sparse.linalg.spsolve`.
+        Sparse linear solver called as ``linear_solver(A, b)``. None uses SuperLU through
+        :func:`scipy.sparse.linalg.spsolve`.
         Defaults to None.
 
     Examples
@@ -132,7 +141,7 @@ class NewtonDirection:
         proposal : ~cge_modeling.solvers.sparse_root.direction.DirectionProposal
             Direction, its slope against the current residuals, and a label describing how it was computed.
         """
-        dx = try_linear_solve(self.linear_solver or spsolve, jac, -res)
+        dx = try_linear_solve(self.linear_solver or superlu_solve, jac, -res)
         if dx is None:
             return _descent_proposal(-(jac.T @ res), res, jac, kind="gradient_fallback")
         return _descent_proposal(dx, res, jac, kind="newton")
