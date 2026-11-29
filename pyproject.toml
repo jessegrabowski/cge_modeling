@@ -39,7 +39,6 @@ dependencies = [
     "better-optimize>=0.5.1,<1",
     "cvxpy<2",
     "ipython<10",
-    "latextable<2",
     "matplotlib<4",
     "narwhals<3",
     "networkx<4",
@@ -49,7 +48,6 @@ dependencies = [
     "pytensor>=3.3.8,<4",
     "rich<16",
     "scipy<2",
-    "texttable<2",
     "xarray<2027",
   ]
 
@@ -112,12 +110,10 @@ env = ["MPLBACKEND=Agg"]
 module = [
     "better_optimize.*",
     "cloudpickle",
-    "latextable",
     "networkx",
     "pandas",
     "scipy.*",
     "squarify",
-    "texttable",
 ]
 ignore_missing_imports = true
 
