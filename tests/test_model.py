@@ -797,12 +797,17 @@ def test_deterministics_of_a_single_state_have_no_step_dim():
 def test_deterministic_dims_follow_the_model_coords_order():
     with CGEModel(coords={"i": ["a", "b"], "j": ["x", "y", "z"]}) as model:
         P = cm.Variable("P", dims=("j", "i"))
-        cm.Equation("prices", P, 1.0)
+        Q = cm.Parameter("Q", dims=("j", "i"))
+        cm.Equation("prices", P, Q)
         deterministic = cm.Deterministic("P_squared", P**2)
+
+    state = model.calibrate({"Q": np.arange(6.0).reshape(3, 2)})
+    P_squared = cm.compute_deterministics(state, model=model)["P_squared"]
 
     assert deterministic.type.dims == ("i", "j")
     assert model["P_squared"] is deterministic
     assert model.deterministics[0].dims == ("i", "j")
+    xr_testing.assert_allclose(P_squared, (state["variables"]["P"] ** 2).transpose("i", "j"))
 
 
 def test_copy_carries_deterministics():
@@ -844,6 +849,14 @@ def test_invalid_deterministic_raises(register, message):
         with CGEModel(coords={"i": ["a", "b"]}):
             P = cm.Variable("P", dims="i")
             register(P)
+
+
+def test_deterministic_built_with_double_equals_raises():
+    with pytest.raises(TypeError, match="deterministic 'excess' is a bool"):
+        with CGEModel(coords={"i": ["a", "b"]}):
+            P = cm.Variable("P", dims="i")
+            Q = cm.Variable("Q", dims="i")
+            cm.Deterministic("excess", P * 2 == Q)
 
 
 @pytest.mark.parametrize(

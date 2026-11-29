@@ -5,8 +5,8 @@ from cge_modeling import model as cm
 from cge_modeling.compile.deterministics import compile_batched_deterministics
 
 
-def test_batched_deterministics_match_each_state_evaluated_alone():
-    with CGEModel(coords={"i": ["a", "b"]}) as model:
+def test_batched_deterministics_evaluate_every_state_in_the_batch():
+    with CGEModel(coords={"i": ["a", "b"]}):
         P = cm.Variable("P", dims="i")
         w = cm.Parameter("w")
         cm.Equation("prices", P, w)
