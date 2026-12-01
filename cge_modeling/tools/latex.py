@@ -36,6 +36,9 @@ POWER = 30
 FRACTION = 35
 ATOM = 40
 
+PRINTS_TRUE_BRANCH = "latex_prints_true_branch"
+"""Tag attribute that makes a switch print as its true branch, for guards that only keep the graph finite."""
+
 SCIENTIFIC_ABOVE = 1e4
 SCIENTIFIC_BELOW = 1e-3
 
@@ -274,6 +277,18 @@ def latex_funcify_Index(op, node, inputs, model, **kwargs):
 @latex_funcify.register(XElemwise)
 def latex_funcify_XElemwise(op, node, inputs, model, **kwargs):
     return latex_funcify(op.scalar_op, node=node, inputs=_unify_dims(inputs), model=model, **kwargs)
+
+
+@latex_funcify.register(ps.Switch)
+def latex_funcify_Switch(op, node, inputs, **kwargs):
+    condition, true_branch, false_branch = inputs
+    if getattr(node.outputs[0].tag, PRINTS_TRUE_BRANCH, False):
+        return true_branch
+    text = (
+        rf"\begin{{cases}} {true_branch.text} & \text{{if }} {condition.text} \\ "
+        rf"{false_branch.text} & \text{{otherwise}} \end{{cases}}"
+    )
+    return _elemwise_term(text, precedence=ATOM, inputs=inputs)
 
 
 @latex_funcify.register(ps.Add)

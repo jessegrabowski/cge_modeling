@@ -311,6 +311,16 @@ def test_rename_onto_a_summed_dim_primes_the_bound_index():
     assert equation_to_latex(equation, model) == r"\sum_{i'} X_{i', i} = Y_{i}"
 
 
+def test_a_switch_prints_as_cases():
+    with CGEModel() as model:
+        x = cm.Variable("x")
+        equation = cm.Equation("Switch", pxm.where(x > 0, x, 0.0), 0.0)
+
+    assert equation_to_latex(equation, model) == (
+        r"\begin{cases} x & \text{if } x > 0 \\ 0 & \text{otherwise} \end{cases} = 0"
+    )
+
+
 def test_unsupported_operations_name_the_equation_and_the_operation():
     with CGEModel(coords={"i": ["a", "b", "c"]}) as model:
         P = cm.Variable("P", dims="i")
