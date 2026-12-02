@@ -997,7 +997,7 @@ def test_freeze_data_makes_the_named_data_constants():
     assert all(
         isinstance(cm.freeze_data(model).get(name), TensorConstant) for name in model.data_names
     )
-    with pytest.raises(ValueError, match=r"\['tau'\] are not data of the model"):
+    with pytest.raises(ValueError, match="'tau' is not data of the model"):
         cm.freeze_data(model, var_names=["tau"])
 
 

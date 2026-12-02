@@ -339,13 +339,13 @@ class CGEModel:
         """Return an uncompiled copy of the model in which the data named in ``frozen_data`` are constants."""
         unknown = [name for name in frozen_data if name not in self._data]
         if unknown:
-            raise ValueError(
-                f"{unknown} are not data of the model. Its data are {self.data_names}."
-            )
+            subject = f"{unknown[0]!r} is not" if len(unknown) == 1 else f"{unknown} are not"
+            raise ValueError(f"{subject} data of the model. Its data are {self.data_names}.")
         unbound_names = self.unbound_data_names
         unbound = [name for name in frozen_data if name in unbound_names]
         if unbound:
-            raise ValueError(f"{unbound} have no values to freeze.")
+            subject = f"{unbound[0]!r} has" if len(unbound) == 1 else f"{unbound} have"
+            raise ValueError(f"{subject} no values to freeze.")
 
         clone = CGEModel(coords=self.coords)
 
