@@ -43,9 +43,17 @@ def compile_batched_deterministics(
         pt.tensor(name=tensor.name, shape=(None, *tensor.type.shape), dtype=tensor.type.dtype)
         for tensor in inputs
     ]
-    batched_outputs = vectorize_graph(
-        outputs=outputs, replace=dict(zip(inputs, batched_inputs, strict=True))
+    batched_outputs = cast(
+        list[pt.TensorVariable],
+        vectorize_graph(outputs=outputs, replace=dict(zip(inputs, batched_inputs, strict=True))),
     )
+    n_states = batched_inputs[0].shape[0]
+    batched_outputs = [
+        batched
+        if batched.ndim > output.ndim
+        else pt.broadcast_to(batched, (n_states, *batched.shape))
+        for output, batched in zip(outputs, batched_outputs, strict=True)
+    ]
 
     return compile_pytensor_function(
         inputs=batched_inputs, outputs=batched_outputs, mode=mode, on_unused_input="ignore"

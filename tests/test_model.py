@@ -861,7 +861,7 @@ def test_copy_carries_deterministics():
         ),
         (
             lambda P: cm.Deterministic("constant", as_xtensor(1.0)),
-            "uses no variables or parameters",
+            "uses no variables, parameters or data",
         ),
         (
             lambda P: cm.Deterministic("renamed", P.rename(i="k")),

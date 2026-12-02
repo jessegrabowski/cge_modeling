@@ -1779,6 +1779,42 @@ def test_invalid_sam_declarations_in_a_model_raise(declare, error, message):
             declare()
 
 
+def test_a_sam_without_data_that_nothing_reads_does_not_block_the_model():
+    prior = pd.DataFrame([[1.0, 2.0], [3.0, 4.0]], index=["a", "b"], columns=["a", "b"])
+    with CGEModel() as model:
+        sam = SymbolicSAM("sam", data=prior)
+        SymbolicSAM("unread", dims=("row", "col"))
+        Y = cm.Variable("Y", dims="row")
+        cm.Equation("Income", Y, sam.sum("col"))
+        cm.Deterministic("total_income", Y.sum("row"))
+
+    state = model.calibrate({})
+
+    assert state["converged"]
+    np.testing.assert_allclose(state["variables"]["Y"], [3.0, 7.0])
+    np.testing.assert_allclose(cm.compute_deterministics(state, model=model)["total_income"], 10.0)
+
+
+def test_a_deterministic_of_data_alone_repeats_over_every_state():
+    prior = pd.DataFrame([[1.0, 2.0], [3.0, 4.0]], index=["a", "b"], columns=["a", "b"])
+    with CGEModel() as model:
+        sam = SymbolicSAM("sam", data=prior)
+        Y = cm.Variable("Y", dims="row")
+        cm.Equation("Income", Y, sam.sum("col"))
+        cm.Deterministic("benchmark_income", sam.sum("col"))
+    path = xr.DataTree.from_dict(
+        {
+            "variables": xr.Dataset({"Y": (("step", "row"), np.ones((3, 2)))}),
+            "parameters": xr.Dataset(),
+        }
+    )
+
+    benchmark_income = cm.compute_deterministics(path, model=model)["benchmark_income"]
+
+    assert benchmark_income.dims == ("step", "row")
+    np.testing.assert_allclose(benchmark_income, [[3.0, 7.0]] * 3)
+
+
 def test_a_model_with_a_sam_without_data_cannot_compile_or_evaluate():
     with CGEModel(coords={"row": ["a", "b"], "col": ["a", "b"]}) as model:
         sam = SymbolicSAM("sam", dims=("row", "col"))
@@ -1790,9 +1826,9 @@ def test_a_model_with_a_sam_without_data_cannot_compile_or_evaluate():
     )
 
     assert model.unbound_data_names == ["sam"]
-    with pytest.raises(ValueError, match=r"Data \['sam'\] have no values"):
+    with pytest.raises(ValueError, match="Data 'sam' has no values"):
         model.compile(functions_to_compile=["root"])
-    with pytest.raises(ValueError, match=r"Data \['sam'\] have no values"):
+    with pytest.raises(ValueError, match="Data 'sam' has no values"):
         model.calibrate({})
-    with pytest.raises(ValueError, match=r"Data \['sam'\] have no values"):
+    with pytest.raises(ValueError, match="Data 'sam' has no values"):
         cm.compute_deterministics(state, model=model)

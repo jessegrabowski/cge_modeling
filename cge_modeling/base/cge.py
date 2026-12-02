@@ -616,7 +616,7 @@ class CGEModel:
             raise ValueError(f"Name {name!r} conflicts with a level of an existing dimension.")
 
     def _check_expression(self, label: str, expression: XTensorVariable) -> None:
-        """Check that ``expression`` has only model dims and is built from this model's variables and parameters."""
+        """Check that ``expression`` has only model dims and reads no inputs other than this model's objects."""
         unknown_dims = [dim for dim in expression.type.dims if dim not in self.coords]
         if unknown_dims:
             raise ValueError(
@@ -625,8 +625,6 @@ class CGEModel:
 
         model_tensors = {obj.owner.inputs[0] for obj in self._model_objects.values()}
         inputs = list(explicit_graph_inputs([expression]))
-        if not inputs:
-            raise ValueError(f"{label} uses no variables or parameters of the model.")
         shared_inputs = [
             variable
             for variable in graph_inputs([expression])
@@ -657,6 +655,12 @@ class CGEModel:
 
         expression = as_xtensor(expression)
         self._check_expression(f"Deterministic {name!r}", expression)
+        if not list(explicit_graph_inputs([expression])) and not any(
+            isinstance(variable, SharedVariable) for variable in graph_inputs([expression])
+        ):
+            raise ValueError(
+                f"Deterministic {name!r} uses no variables, parameters or data of the model."
+            )
         dims = [dim for dim in self.coords if dim in expression.type.dims]
         expression = expression.transpose(*dims)
 
@@ -683,6 +687,8 @@ class CGEModel:
         lhs, rhs = as_xtensor(lhs), as_xtensor(rhs)
         residual = lhs - rhs
         self._check_expression(f"Equation {name!r}", residual)
+        if not list(explicit_graph_inputs([residual])):
+            raise ValueError(f"Equation {name!r} uses no variables or parameters of the model.")
 
         residual = residual.transpose(*[dim for dim in self.coords if dim in residual.type.dims])
 
@@ -772,7 +778,7 @@ class CGEModel:
         from cge_modeling.compile.pytensor import compile_pytensor_cge_functions
 
         self.check_initialization()
-        self._check_data_bound()
+        self._check_data_bound([equation.residual for equation in self.equations])
         _log.info(
             f"Compiling a model with {self.n_equations} equations, {self.n_variables} variables, "
             f"{self.n_parameters} parameters"
@@ -931,10 +937,21 @@ class CGEModel:
             if not _holds_value(self._model_objects[name].owner.inputs[0])
         ]
 
-    def _check_data_bound(self) -> None:
-        if self.unbound_data_names:
+    def _check_data_bound(self, expressions: Sequence[XTensorVariable]) -> None:
+        """Check that every datum ``expressions`` read has a value."""
+        read = set(graph_inputs(expressions))
+        unbound = [
+            name
+            for name in self.unbound_data_names
+            if self._model_objects[name].owner.inputs[0] in read
+        ]
+        if len(unbound) == 1:
             raise ValueError(
-                f"Data {self.unbound_data_names} have no values. Declare them with data before compiling."
+                f"Data {unbound[0]!r} has no values. Declare it with data before compiling."
+            )
+        if unbound:
+            raise ValueError(
+                f"Data {unbound} have no values. Declare them with data before compiling."
             )
 
     @property
@@ -1322,7 +1339,7 @@ class CGEModel:
         data = {} if data is None else data
         initial_values = {} if initial_values is None else initial_values
 
-        self._check_data_bound()
+        self._check_data_bound([equation.residual for equation in self.equations])
         system = compile_calibration_system(self)
         entries, residual = calibrate_entries(
             system=system, data=data, initial_values=initial_values, max_iter=max_iter
@@ -2154,7 +2171,7 @@ class CGEModel:
             for obj, tensor in zip(objects, inputs, strict=True)
         ]
 
-        self._check_data_bound()
+        self._check_data_bound([self[name] for name in names])
         f_deterministics = compile_batched_deterministics(
             expressions=[self[name] for name in names], inputs=inputs, mode=_compile_mode(mode)
         )
