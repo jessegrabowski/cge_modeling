@@ -33,7 +33,9 @@ def prod_to_no_zero_prod(fgraph, node):
     """
     if isinstance(node.op, Prod) and not node.op.no_zeros_in_input:
         (x,) = node.inputs
-        new_op = Prod(dtype=node.op.dtype, acc_dtype=node.op.dtype, no_zeros_in_input=True)
+        new_op = Prod(
+            axis=node.op.axis, dtype=node.op.dtype, acc_dtype=node.op.dtype, no_zeros_in_input=True
+        )
         return [new_op(x)]
 
 
