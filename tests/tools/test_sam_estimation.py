@@ -8,12 +8,14 @@ import cvxpy as cp
 import numpy as np
 import pandas as pd
 import polars as pl
+import pytensor.xtensor.math as pxm
 import pytest
 import xarray as xr
 
 from cge_modeling import CGEModel
 from cge_modeling import model as cm
 from cge_modeling.base.sam_variable import SAMVariable
+from cge_modeling.tools.calibration import UndeterminedBlockError
 from cge_modeling.tools.sam_estimation import (
     KL,
     LeastSquares,
@@ -1523,6 +1525,46 @@ def test_a_sam_in_a_model_selects_by_label_onto_model_dims():
 
     model.get("sam").set_value(2.0 * prior.to_numpy())
     np.testing.assert_allclose(capital.eval(), [0.0, 60.0])
+
+
+def test_a_sam_mask_calibrates_once_the_data_are_frozen():
+    with CGEModel(coords={"factor": ["Capital", "Labor"], "sector": ["Agr", "Svc"]}) as model:
+        sam = SymbolicSAM("sam", data=five_account_sam())
+        payments = sam.sel(row="Factor", col="Activity", dims={"row": "factor", "col": "sector"})
+        uses = payments.ne(0.0)
+        share = payments / payments.sum("factor")
+        F = cm.Variable("F", dims=("factor", "sector"))
+        VA = cm.Variable("VA", dims="sector")
+        w = cm.Variable("w", dims="factor")
+        A = cm.Parameter("A", dims="sector")
+        F_bar = cm.Parameter("F_bar", dims="factor")
+        VA_bar = cm.Parameter("VA_bar", dims="sector")
+        log_technology = pxm.where(uses, share * pxm.log(pxm.where(uses, F, 1.0)), 0.0).sum(
+            "factor"
+        )
+        cm.Equation(
+            "Demand for <dim:factor> in <dim:sector>", w * F, pxm.where(uses, share * VA, 0.0)
+        )
+        cm.Equation("Value added in <dim:sector>", VA, A * pxm.exp(log_technology))
+        cm.Equation("Market for <dim:factor>", F.sum("sector"), F_bar)
+        cm.Equation("Spending on <dim:sector>", VA, VA_bar)
+
+    benchmark = payments.eval()
+    data = {
+        "F": benchmark,
+        "w": np.ones(2),
+        "F_bar": benchmark.sum(axis=1),
+        "VA_bar": benchmark.sum(axis=0),
+    }
+    with pytest.raises(
+        UndeterminedBlockError, match=r"calling cm\.freeze_data can sometimes fix this"
+    ):
+        model.calibrate(data)
+    state = cm.freeze_data(model).calibrate(data)
+
+    assert state["converged"]
+    np.testing.assert_allclose(state["variables"]["VA"], [50.0, 50.0])
+    np.testing.assert_allclose(state["parameters"]["A"], [50.0 / (30.0**0.6 * 20.0**0.4), 1.0])
 
 
 def test_a_group_with_one_account_selects_like_a_single_label():
