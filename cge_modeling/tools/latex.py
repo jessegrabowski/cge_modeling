@@ -184,9 +184,15 @@ def latex_funcify(op, node=None, inputs=None, model=None, **kwargs) -> LatexTerm
 @latex_funcify.register(XTensorFromTensor)
 def latex_funcify_XTensorFromTensor(op, node, model, **kwargs):
     [tensor] = node.inputs
-    model_object = model._variables.get(tensor.name) or model._parameters.get(tensor.name)
+    model_object = (
+        model._variables.get(tensor.name)
+        or model._parameters.get(tensor.name)
+        or model._data.get(tensor.name)
+    )
     if model_object is None:
-        raise NotImplementedError(f"{tensor.name!r} is not a variable or parameter of the model")
+        raise NotImplementedError(
+            f"{tensor.name!r} is not a variable, parameter or data of the model"
+        )
 
     placeholders = [_placeholder(node, key=position) for position in range(len(op.dims))]
     subscript = "_{" + ", ".join(placeholders) + "}" if placeholders else ""

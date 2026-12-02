@@ -24,8 +24,10 @@ from better_optimize.utilities import ToggleableProgress
 from cloudpickle import cloudpickle
 from IPython.display import Latex
 from pytensor.compile.mode import Mode, get_mode
+from pytensor.compile.sharedvalue import SharedVariable, shared
 from pytensor.graph.replace import graph_replace
-from pytensor.graph.traversal import explicit_graph_inputs
+from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs
+from pytensor.tensor.variable import TensorConstant
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.basic import xtensor_from_tensor
 from pytensor.xtensor.type import XTensorVariable
@@ -36,7 +38,7 @@ from cge_modeling.base.function_wrappers import (
     select_free_variable_entries,
     wrap_compiled_function_for_scipy,
 )
-from cge_modeling.base.primitives import Deterministic, Parameter, Variable
+from cge_modeling.base.primitives import Data, Deterministic, Parameter, Variable
 from cge_modeling.base.utilities import (
     _replace_dim_marker_with_dim_name,
     create_final_param_dict,
@@ -77,6 +79,20 @@ from cge_modeling.tools.progress import (
 )
 
 _log = logging.getLogger(__name__)
+
+
+def _holds_value(tensor: Any) -> bool:
+    """Return whether a data tensor holds values, as opposed to being declared without them."""
+    return isinstance(tensor, SharedVariable | TensorConstant)
+
+
+def _data_value(tensor: Any) -> np.ndarray | None:
+    """Return the value held by a data tensor, or None when the data were declared without values."""
+    if isinstance(tensor, SharedVariable):
+        return tensor.get_value()
+    if isinstance(tensor, TensorConstant):
+        return tensor.data
+    return None
 
 
 @ft.lru_cache
@@ -173,6 +189,7 @@ class CGEModel:
 
         self._model_objects: dict[str, ModelObjectVariable] = {}
         self._xtensor_equations: dict[str, XTensorEquation] = {}
+        self._data: dict[str, Data] = {}
         self._deterministics: dict[str, Deterministic] = {}
         self._deterministic_expressions: dict[str, XTensorVariable] = {}
         self._context_tokens: list = []
@@ -213,15 +230,15 @@ class CGEModel:
         model_stack.reset(self._context_tokens.pop())
 
     def __getitem__(self, name: str) -> XTensorVariable:
-        """Return the variable, parameter or deterministic named ``name`` that was registered in a ``with`` block."""
+        """Return the variable, parameter, data or deterministic named ``name``."""
         if name in self._deterministic_expressions:
             return self._deterministic_expressions[name]
         try:
             return self._model_objects[name]
         except KeyError:
             raise KeyError(
-                f"{name!r} is not a variable, parameter or deterministic registered in a `with` block on this "
-                "model."
+                f"{name!r} is not a variable, parameter, data or deterministic registered in a `with` block on "
+                "this model."
             ) from None
 
     def label_positions(self, dim: str, labels: Any) -> int | list[int]:
@@ -316,9 +333,38 @@ class CGEModel:
 
             extended.n_equations, model.n_equations  # (3, 2)
         """
+        return self._copy(frozen_data=())
+
+    def _copy(self, frozen_data: Sequence[str]) -> "CGEModel":
+        """Return an uncompiled copy of the model in which the data named in ``frozen_data`` are constants."""
+        unknown = [name for name in frozen_data if name not in self._data]
+        if unknown:
+            raise ValueError(
+                f"{unknown} are not data of the model. Its data are {self.data_names}."
+            )
+        unbound_names = self.unbound_data_names
+        unbound = [name for name in frozen_data if name in unbound_names]
+        if unbound:
+            raise ValueError(f"{unbound} have no values to freeze.")
+
         clone = CGEModel(coords=self.coords)
 
         replacements = {}
+        for datum in self.data:
+            xtensor = self._model_objects[datum.name]
+            tensor = xtensor.owner.inputs[0]
+            cloned_datum = clone._register_data(
+                name=datum.name,
+                value=_data_value(tensor),
+                dims=datum.dims,
+                description=datum.description,
+                latex_name=datum.latex_name,
+                extend_subscript=datum.extend_subscript,
+                frozen=datum.name in frozen_data or isinstance(tensor, TensorConstant),
+            )
+            cloned_datum.__class__ = type(xtensor)
+            replacements[tensor] = cloned_datum.owner.inputs[0]
+
         for obj in [*self.variables, *self.parameters]:
             cloned_object = clone._register_model_object(
                 name=obj.name,
@@ -502,10 +548,61 @@ class CGEModel:
         self._model_objects[name] = xtensor
         return xtensor
 
-    def _check_object_name(self, name: str) -> None:
-        if name in self.variable_names + self.parameter_names + self.deterministic_names:
+    def _register_data(
+        self,
+        name: str,
+        value: Any,
+        dims: str | list[str] | tuple[str, ...] | None,
+        description: str | None,
+        latex_name: str | None,
+        extend_subscript: bool | int,
+        frozen: bool,
+    ) -> ModelObjectVariable:
+        self._check_object_name(name)
+        obj = Data(
+            name=name,
+            dims=dims,
+            description=description,
+            latex_name=latex_name,
+            extend_subscript=extend_subscript,
+        )
+
+        normalized_dims = cast(tuple[str, ...], obj.dims)
+        unknown_dims = [dim for dim in normalized_dims if dim not in self.coords]
+        if unknown_dims:
             raise ValueError(
-                f"The model already has a variable, parameter or deterministic named {name!r}."
+                f"{name!r} has dims {unknown_dims} that are not in the model coords {list(self.coords)}."
+            )
+
+        shape = tuple(infer_object_shape_from_coords(obj, self.coords))
+        if value is None:
+            tensor = pt.tensor(name, shape=shape)
+        else:
+            value = np.asarray(value)
+            if value.shape != shape:
+                raise ValueError(
+                    f"Data {name!r} has shape {value.shape}, but its dims {list(normalized_dims)} have shape "
+                    f"{shape}."
+                )
+            tensor = (
+                pt.constant(value, name=name) if frozen else shared(value, name=name, shape=shape)
+            )
+        xtensor = xtensor_from_tensor(tensor, dims=normalized_dims, name=name)
+        xtensor.__class__ = ModelObjectVariable
+
+        self._data[name] = obj
+        self._model_objects[name] = xtensor
+        return xtensor
+
+    def _check_object_name(self, name: str) -> None:
+        if name in [
+            *self.variable_names,
+            *self.parameter_names,
+            *self.data_names,
+            *self.deterministic_names,
+        ]:
+            raise ValueError(
+                f"The model already has a variable, parameter, data or deterministic named {name!r}."
             )
         if name in self.coords:
             raise ValueError(f"Name {name!r} conflicts with an existing dimension name.")
@@ -530,7 +627,14 @@ class CGEModel:
         inputs = list(explicit_graph_inputs([expression]))
         if not inputs:
             raise ValueError(f"{label} uses no variables or parameters of the model.")
-        foreign_inputs = [variable for variable in inputs if variable not in model_tensors]
+        shared_inputs = [
+            variable
+            for variable in graph_inputs([expression])
+            if isinstance(variable, SharedVariable)
+        ]
+        foreign_inputs = [
+            variable for variable in [*inputs, *shared_inputs] if variable not in model_tensors
+        ]
         if foreign_inputs:
             raise ValueError(
                 f"{label} uses inputs that are not objects of this model: {foreign_inputs}."
@@ -668,6 +772,7 @@ class CGEModel:
         from cge_modeling.compile.pytensor import compile_pytensor_cge_functions
 
         self.check_initialization()
+        self._check_data_bound()
         _log.info(
             f"Compiling a model with {self.n_equations} equations, {self.n_variables} variables, "
             f"{self.n_parameters} parameters"
@@ -808,6 +913,31 @@ class CGEModel:
         return list(self._xtensor_equations.values())
 
     @property
+    def data_names(self) -> list[str]:
+        """The names of the model's data, in declaration order."""
+        return list(self._data)
+
+    @property
+    def data(self) -> list[Data]:
+        """The model's data, in declaration order."""
+        return list(self._data.values())
+
+    @property
+    def unbound_data_names(self) -> list[str]:
+        """The names of the model's data that were declared without values, in declaration order."""
+        return [
+            name
+            for name in self._data
+            if not _holds_value(self._model_objects[name].owner.inputs[0])
+        ]
+
+    def _check_data_bound(self) -> None:
+        if self.unbound_data_names:
+            raise ValueError(
+                f"Data {self.unbound_data_names} have no values. Declare them with data before compiling."
+            )
+
+    @property
     def deterministic_names(self) -> list[str]:
         """The names of the model's deterministics, in declaration order."""
         return list(self._deterministics)
@@ -848,6 +978,13 @@ class CGEModel:
 
     def _get_object(self, obj_name: str, group: Literal["variables", "parameters"]):
         return getattr(self, f"_{group}")[obj_name]
+
+    def _model_object(self, name: str) -> Variable | Parameter | Data:
+        """Return the variable, parameter or data named ``name``, as its description with dims."""
+        for group in (self._variables, self._parameters, self._data):
+            if name in group:
+                return group[name]
+        raise ValueError(f'Requested name "{name}" is not a known parameter, variable or data.')
 
     def get_parameter(self, param_name: str) -> Parameter:
         """
@@ -963,19 +1100,27 @@ class CGEModel:
 
     def get(
         self, names: str | list[str] | None = None
-    ) -> Variable | Parameter | list[Variable | Parameter]:
+    ) -> (
+        Variable
+        | Parameter
+        | SharedVariable
+        | TensorConstant
+        | list[Variable | Parameter | SharedVariable | TensorConstant]
+    ):
         """
-        Return variables or parameters by name.
+        Return variables, parameters or data by name.
 
         Parameters
         ----------
         names : str or list of str, optional
-            Names of variables or parameters. Default is None, which returns every parameter and variable.
+            Names of variables, parameters or data. Default is None, which returns every parameter and variable.
 
         Returns
         -------
-        out : Variable, Parameter, or list of Variable and Parameter
-            The requested object when one name is given, otherwise the list of requested objects.
+        out : Variable, Parameter, SharedVariable, TensorConstant, or list of them
+            The requested object when one name is given, otherwise the list of requested objects. Data are returned
+            as the shared variable that holds their value, so ``model.get(name).set_value(value)`` changes it. Data
+            frozen by :func:`~cge_modeling.freeze_data` are returned as constants.
 
         Examples
         --------
@@ -998,14 +1143,18 @@ class CGEModel:
         if isinstance(names, str):
             names = [names]
 
-        out: list[Variable | Parameter] = []
+        out: list[Variable | Parameter | SharedVariable | TensorConstant] = []
         for name in names:
             if name in self.variable_names:
                 out.append(self._variables[name])
             elif name in self.parameter_names:
                 out.append(self._parameters[name])
+            elif name in self.data_names:
+                out.append(self._model_objects[name].owner.inputs[0])
             else:
-                raise ValueError(f'Requested name "{name}" is not a known parameter or variable.')
+                raise ValueError(
+                    f'Requested name "{name}" is not a known parameter, variable or data.'
+                )
         if len(out) == 1:
             return out[0]
 
@@ -1031,7 +1180,7 @@ class CGEModel:
 
             tuple(model.get_shape("Y"))  # (2,)
         """
-        obj = self.get(name)
+        obj = self._model_object(name)
         return (len(self.coords[dim]) for dim in obj.dims)
 
     def summary(
@@ -1173,6 +1322,7 @@ class CGEModel:
         data = {} if data is None else data
         initial_values = {} if initial_values is None else initial_values
 
+        self._check_data_bound()
         system = compile_calibration_system(self)
         entries, residual = calibrate_entries(
             system=system, data=data, initial_values=initial_values, max_iter=max_iter
@@ -1843,6 +1993,18 @@ class CGEModel:
                     f"equilibrium_tol={equilibrium_tol:g}."
                 )
 
+        shocked_data = [
+            name
+            for shocks in (final_values, final_delta, final_delta_pct)
+            for name in (shocks or {})
+            if name in self.data_names
+        ]
+        if shocked_data:
+            raise ValueError(
+                f"{shocked_data} are data, which a simulation cannot shock. Change them with "
+                "model.get(name).set_value(value) before simulating."
+            )
+
         initial_values = deepcopy(x0_var_param)
         final_param_dict = create_final_param_dict(
             x0_var_param, final_values, final_delta, final_delta_pct
@@ -1992,6 +2154,7 @@ class CGEModel:
             for obj, tensor in zip(objects, inputs, strict=True)
         ]
 
+        self._check_data_bound()
         f_deterministics = compile_batched_deterministics(
             expressions=[self[name] for name in names], inputs=inputs, mode=_compile_mode(mode)
         )
@@ -2125,7 +2288,7 @@ class CGEModel:
 
             model.check_shape([100.0, 200.0], "Y")  # array([100., 200.])
         """
-        obj = self.get(name)
+        obj = self._model_object(name)
         dims = obj.dims
         shape = tuple([len(self.coords[i]) for i in dims])
         data = np.array(data)
@@ -2219,7 +2382,7 @@ class CGEModel:
 
             model.initialize_parameter("A", value=1.0)  # array([1., 1.])
         """
-        dims = self.get(name).dims
+        dims = self._model_object(name).dims
         size = [len(self.coords[dim]) for dim in dims]
         return np.full(size, value)
 

@@ -18,10 +18,9 @@ from scipy.sparse import coo_array, csr_array, diags_array, vstack
 from scipy.sparse.csgraph import connected_components
 from scipy.special import kl_div
 
+from cge_modeling.base.context import model_stack
+from cge_modeling.base.sam_variable import COLUMN, ROW, register_sam
 from cge_modeling.solvers.sparse_root import newton_armijo, sparse_root
-
-ROW = "row"
-COLUMN = "col"
 
 DUAL_SOLVER = "dual"
 ACCOUNTING_IDENTITY = "accounting identity"
@@ -855,6 +854,13 @@ class SymbolicSAM:
     Each nonzero cell of the prior is an entry of the vector ``cells``, in row-major order, and keeps the sign of its
     prior value. Cells that are zero in the prior stay zero.
 
+    Inside a model, or with ``model`` given, ``SymbolicSAM(name, data=None, dims=None, model=None,
+    extract_coords=True)`` registers the SAM's matrix on the model as data and returns it as a
+    :class:`~cge_modeling.base.sam_variable.SAMVariable`, whose ``sel`` resolves labels through the model's coords.
+    With data and no dims, the dims and coords come from a DataFrame's or DataArray's labels when ``extract_coords``
+    is True. With dims, the data are read by position, so their rows and columns must already be in the order of
+    the model's coords. Without data, the matrix has no values, and the model cannot be compiled.
+
     Parameters
     ----------
     prior : pandas.DataFrame, xarray.DataArray or eager narwhals-compatible frame
@@ -887,7 +893,35 @@ class SymbolicSAM:
         sam = cm.SymbolicSAM(prior)
         estimate = sam.fit()
         estimate.sam
+
+    Declare the balanced SAM in a model, and mark which sectors pay wages:
+
+    .. code-block:: python
+
+        import pandas as pd
+
+        import cge_modeling as cm
+
+        accounts = pd.MultiIndex.from_tuples([("Factor", "Labor"), ("Activity", "Agr"), ("Activity", "Svc")])
+        balanced = pd.DataFrame([[0.0, 30.0, 0.0],
+                                 [0.0, 0.0, 30.0],
+                                 [30.0, 0.0, 0.0]],
+                                index=accounts,
+                                columns=accounts)
+
+        with cm.CGEModel(coords={"sector": ["Agr", "Svc"]}) as model:
+            sam = cm.SymbolicSAM("sam", data=balanced)
+            pays_wages = sam.sel(row=("Factor", "Labor"), col="Activity", dims={"col": "sector"}).ne(0.0)
+
+        pays_wages.eval()  # array([ True, False])
     """
+
+    def __new__(cls, *args, **kwargs):
+        # A model passed by position is register_sam's fourth argument.
+        model = kwargs.get("model", args[3] if len(args) > 3 else None)
+        if not (args or kwargs) or (model is None and not model_stack.get()):
+            return super().__new__(cls)
+        return register_sam(*args, **kwargs)
 
     def __init__(self, prior: IntoDataFrame | xr.DataArray, index_column: str | None = None):
         self._native_prior = prior

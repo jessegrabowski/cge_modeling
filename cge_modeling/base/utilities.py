@@ -148,14 +148,14 @@ def _replace_dim_marker_with_dim_name(s: str) -> str:
 
 
 def infer_object_shape_from_coords(
-    obj: Variable | Parameter, coords: Mapping[str, Sequence[str | int]]
+    obj: ModelObject, coords: Mapping[str, Sequence[str | int]]
 ) -> tuple[int, ...]:
     """
     Infer the shape of a CGE Model object from a provided coordinate dictionary.
 
     Parameters
     ----------
-    obj: Union[Variable, Parameter]
+    obj: ModelObject
         A CGE Model object
     coords: dict[str, list[str]]
         A dictionary of coordinates, mapping dimension names to lists of labels associated with that dimension.
