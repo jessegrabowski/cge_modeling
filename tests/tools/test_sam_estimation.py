@@ -1578,6 +1578,53 @@ def test_a_group_with_one_account_selects_like_a_single_label():
     np.testing.assert_allclose(household_capital.eval(), 7.0)
 
 
+def test_a_sam_selects_by_full_labels_and_by_level_name_onto_flat_model_dims():
+    with CGEModel(coords={"factor": ["Labor", "Capital"], "sector": ["Svc", "Agr"]}):
+        sam = SymbolicSAM("sam", data=five_account_sam())
+        by_tuples = sam.sel(
+            row=[("Factor", "Capital"), ("Factor", "Labor")],
+            col=("Activity", "Agr"),
+            dims={"row": "factor"},
+        )
+        by_levels = sam.sel(
+            row_group="Factor",
+            col_group="Activity",
+            dims={"row_group": "factor", "col_group": "sector"},
+        )
+        capital = sam.sel(row_account="Capital", col="Activity", dims={"col": "sector"})
+
+    np.testing.assert_allclose(by_tuples.eval(), [20.0, 30.0])
+    assert by_levels.type.dims == ("factor", "sector")
+    np.testing.assert_allclose(by_levels.eval(), [[50.0, 20.0], [0.0, 30.0]])
+    np.testing.assert_allclose(capital.eval(), [0.0, 30.0])
+
+
+@pytest.mark.parametrize(
+    "select, message",
+    [
+        (
+            lambda sam: sam.sel(row="Capital"),
+            r"'Capital' is not a label of dimension 'row'\. It names \[\('Factor', 'Capital'\)\] at level "
+            r"'row_account'\. Select one with its full label, or all of them with row_account='Capital'",
+        ),
+        (
+            lambda sam: sam.sel(row=("Factor", "Land")),
+            r"is not a label of dimension 'row'\. Its groups are \['Factor', 'Activity', 'Institution'\]",
+        ),
+        (
+            lambda sam: sam.sel(row_account="Land"),
+            r"'Land' is not a value of level 'row_account' of dimension 'row'",
+        ),
+    ],
+    ids=["inner_label", "missing_label", "missing_level_value"],
+)
+def test_a_sam_selection_of_unknown_labels_names_what_exists(select, message):
+    with CGEModel():
+        sam = SymbolicSAM("sam", data=five_account_sam())
+        with pytest.raises(KeyError, match=message):
+            select(sam)
+
+
 def test_a_sam_selects_through_an_explicit_model_outside_its_block():
     with CGEModel(coords={"sector": ["Agr", "Svc"]}) as model:
         sam = SymbolicSAM("sam", data=five_account_sam())

@@ -67,18 +67,54 @@ def _level_name(dim: str, name: Any, position: int) -> str:
     return name if name.startswith(f"{dim}_") else f"{dim}_{name}"
 
 
-def positions_of_labels(labels: pd.Index, selection: Any) -> int | np.ndarray:
+def positions_of_labels(dim: str, labels: pd.Index, selection: Any) -> int | np.ndarray:
     """
-    Return the positions of ``selection`` in ``labels``, where a leading part of a MultiIndex label selects every
-    label under it. A single label, or a group with one label in it, gives one position.
+    Return the positions of ``selection`` along ``dim``, whose labels are ``labels``, where a leading part of a
+    MultiIndex label selects every label under it. A single label, or a group with one label in it, gives one position.
     """
-    positions = pd.Series(np.arange(len(labels)), index=labels).loc[selection]
+    positions = locate_labels(dim, pd.Series(np.arange(len(labels)), index=labels), selection)
     if np.ndim(positions) == 0:
         return int(positions)
     positions = positions.to_numpy()
     if positions.size == 1 and not isinstance(selection, list):
         return int(positions[0])
     return positions
+
+
+def locate_labels(dim: str, positions: pd.Series, selection: Any) -> Any:
+    """Return ``positions.loc[selection]``, raising a KeyError that names the labels of ``dim`` it cannot find."""
+    try:
+        return positions.loc[selection]
+    except KeyError:
+        raise KeyError(_missing_label_message(dim, positions.index, selection)) from None
+
+
+def _missing_label_message(dim: str, labels: pd.Index, selection: Any) -> str:
+    if isinstance(selection, list):
+        missing = [item for item in selection if not _is_label(labels, item)]
+        if len(missing) == 1:
+            return f"{missing[0]!r} is not a label of dimension {dim!r}."
+        return f"{missing} are not labels of dimension {dim!r}."
+    message = f"{selection!r} is not a label of dimension {dim!r}"
+    if not isinstance(labels, pd.MultiIndex):
+        return f"{message}: {list(labels)}."
+    if not isinstance(selection, tuple):
+        for position, level in enumerate(labels.names[1:], start=1):
+            matches = [label for label in labels if label[position] == selection]
+            if matches:
+                return (
+                    f"{message}. It names {matches} at level {level!r}. Select one with its full label, or all of "
+                    f"them with {level}={selection!r}."
+                )
+    return f"{message}. Its groups are {list(labels.get_level_values(0).unique())}."
+
+
+def _is_label(labels: pd.Index, item: Any) -> bool:
+    try:
+        pd.Series(np.arange(len(labels)), index=labels).loc[item]
+    except KeyError:
+        return False
+    return True
 
 
 def xarray_coords(coords: Mapping[str, Any]) -> xr.Coordinates:

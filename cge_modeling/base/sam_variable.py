@@ -10,7 +10,7 @@ import xarray as xr
 from pytensor.xtensor.type import XTensorVariable
 
 from cge_modeling.base.context import modelcontext
-from cge_modeling.base.utilities import dim_labels
+from cge_modeling.base.utilities import dim_labels, locate_labels
 
 if TYPE_CHECKING:
     from cge_modeling.base.cge import CGEModel
@@ -48,18 +48,23 @@ class SAMVariable(XTensorVariable):
         """
         Select by label, resolving the labels through the coords of ``model`` or of the active model.
 
+        Select blocks before passing them to a function of :mod:`pytensor.xtensor.math`, such as ``pxm.where``,
+        whose result has no ``sel`` by label.
+
         Parameters
         ----------
         dims : dict of str to str, optional
             The model dim to put each selected dim onto, for selections that keep several labels. The selected labels
-            must be exactly the labels of that model dim, and the selection takes its order. Default is None, which
-            allows only selections of one label or one group with one label in it.
+            must be exactly the labels of that model dim, and the selection takes its order. Levels that all selected
+            labels share are dropped before the comparison with a model dim whose labels are not a MultiIndex.
+            Default is None, which allows only selections of one label or one group with one label in it.
         model : CGEModel, optional
             Model whose coords resolve the labels. Default is None, which uses the model of the enclosing ``with``
             block.
         **selections
-            Labels to select, keyed by dim. A leading part of a MultiIndex label, such as ``"Factor"``, selects every
-            label under it.
+            Labels to select, keyed by dim or by the name of a MultiIndex level of a dim, such as ``row_level_1``. A
+            leading part of a MultiIndex label, such as ``"Factor"``, selects every label under it, and a level value
+            selects every label that has it.
 
         Returns
         -------
@@ -68,20 +73,25 @@ class SAMVariable(XTensorVariable):
         """
         model = modelcontext(model)
         coords = model.coords
-        dims = {} if dims is None else dims
-        _check_dims_mapping(dims, selections)
+        selections_by_dim = _selections_by_dim(selections, self.type.dims, coords)
+        dims = {
+            _dim_of_level(key, self.type.dims, coords): target
+            for key, target in (dims or {}).items()
+        }
+        _check_dims_mapping(dims, selections_by_dim)
         for dim, length in zip(self.type.dims, self.type.shape, strict=True):
-            if dim in selections and length != len(coords[dim]):
+            if dim in selections_by_dim and length != len(coords[dim]):
                 raise ValueError(
                     f"{dim!r} has {length} labels here and {len(coords[dim])} in the model's coords. Select in the "
                     "model the SAM belongs to"
                 )
 
         indexers, renames = {}, {}
-        for dim, selection in selections.items():
-            positions = model.label_positions(dim, selection)
-            if isinstance(positions, int):
-                indexers[dim] = positions
+        for dim, dim_selections in selections_by_dim.items():
+            positions = _selected_positions(dim, _as_index(coords[dim]), dim_selections)
+            keeps_a_list = any(isinstance(selection, list) for _, selection in dim_selections)
+            if np.ndim(positions) == 0 or (positions.size == 1 and not keeps_a_list):
+                indexers[dim] = int(np.asarray(positions).item())
                 continue
 
             if dim not in dims:
@@ -90,22 +100,100 @@ class SAMVariable(XTensorVariable):
                     f"dims={{{dim!r}: ...}}"
                 )
             model_dim = dims[dim]
-            selected_labels = pd.Series(
-                np.asarray(positions), index=_remaining_labels(coords[dim], selection)
-            )
             model_labels = _as_index(coords[model_dim])
-            missing = model_labels.difference(selected_labels.index).tolist()
-            extra = selected_labels.index.difference(model_labels).tolist()
+            if not isinstance(model_labels, pd.MultiIndex):
+                positions.index = _without_shared_levels(positions.index)
+            missing = model_labels.difference(positions.index).tolist()
+            extra = positions.index.difference(model_labels).tolist()
             if missing or extra:
                 raise ValueError(
                     f"The labels selected on {dim!r} do not match the coords of {model_dim!r}: missing {missing}, "
                     f"extra {extra}"
                 )
 
-            indexers[dim] = selected_labels.reindex(model_labels).to_numpy()
+            indexers[dim] = positions.reindex(model_labels).to_numpy()
             renames[dim] = model_dim
 
         return self.isel(indexers).rename(renames)
+
+
+def _dim_of_key(key: str, sam_dims: Sequence[str], coords: Mapping[str, Any]) -> str:
+    """Return the dim that ``key`` names, either directly or as the name of one of its MultiIndex levels."""
+    dim = _dim_of_level(key, sam_dims, coords)
+    if dim in coords:
+        return dim
+    raise ValueError(
+        f"Unknown dimension {key!r}. Model dims are {list(coords)}, and the levels of the SAM's dims are "
+        f"{list(_level_dims(sam_dims, coords))}."
+    )
+
+
+def _dim_of_level(key: str, sam_dims: Sequence[str], coords: Mapping[str, Any]) -> str:
+    """Return the dim whose MultiIndex level ``key`` names, or ``key`` itself when it names no level."""
+    return _level_dims(sam_dims, coords).get(key, key)
+
+
+def _level_dims(sam_dims: Sequence[str], coords: Mapping[str, Any]) -> dict[str, str]:
+    return {
+        name: dim
+        for dim in sam_dims
+        if isinstance(coords.get(dim), pd.MultiIndex)
+        for name in coords[dim].names
+    }
+
+
+def _selections_by_dim(
+    selections: Mapping[str, Any], sam_dims: Sequence[str], coords: Mapping[str, Any]
+) -> dict[str, list[tuple[str | None, Any]]]:
+    """Group ``selections`` by the dim they select on, as pairs of a level name, or None for the dim, and labels."""
+    by_dim: dict[str, list[tuple[str | None, Any]]] = {}
+    for key, selection in selections.items():
+        dim = _dim_of_key(key, sam_dims, coords)
+        by_dim.setdefault(dim, []).append((None if key == dim else key, selection))
+    return by_dim
+
+
+def _selected_positions(
+    dim: str, labels: pd.Index, dim_selections: list[tuple[str | None, Any]]
+) -> Any:
+    """Return the positions the selections on ``dim`` keep, indexed by the labels they keep."""
+    positions = pd.Series(np.arange(len(labels)), index=labels)
+    for level, selection in dim_selections:
+        if level is None:
+            continue
+        values = selection if isinstance(selection, list) else [selection]
+        level_values = labels.get_level_values(level)
+        unknown = [value for value in values if value not in set(level_values)]
+        if unknown:
+            subject = (
+                f"{unknown[0]!r} is not a value"
+                if len(unknown) == 1
+                else f"{unknown} are not values"
+            )
+            raise KeyError(
+                f"{subject} of level {level!r} of dimension {dim!r}: {list(level_values.unique())}."
+            )
+        positions = positions.loc[positions.index.get_level_values(level).isin(values)]
+
+    for level, selection in dim_selections:
+        if level is None:
+            positions = locate_labels(dim, positions, selection)
+
+    if np.ndim(positions) != 0 and positions.size == 0:
+        raise ValueError(f"The selections on {dim!r} keep no labels.")
+    return positions
+
+
+def _without_shared_levels(labels: pd.Index) -> pd.Index:
+    """Drop the MultiIndex levels whose value every label shares, keeping at least the last level."""
+    if not isinstance(labels, pd.MultiIndex):
+        return labels
+    shared = [
+        level for level in range(labels.nlevels) if labels.get_level_values(level).nunique() == 1
+    ]
+    if len(shared) == labels.nlevels:
+        shared = shared[:-1]
+    return labels.droplevel(shared) if shared else labels
 
 
 def _check_dims_mapping(dims: Mapping[str, str], selections: Mapping[str, Any]) -> None:
@@ -119,11 +207,6 @@ def _check_dims_mapping(dims: Mapping[str, str], selections: Mapping[str, Any]) 
             f"dims maps several selections onto {repeated}. Give each selection its own model dim, such as a second "
             "dim with the same labels"
         )
-
-
-def _remaining_labels(labels: Sequence[Any] | pd.Index, selection: Any) -> pd.Index:
-    """Return the labels a selection keeps, without the MultiIndex levels it fixed."""
-    return pd.Series(np.arange(len(labels)), index=_as_index(labels)).loc[selection].index
 
 
 def _as_index(labels: Sequence[Any] | pd.Index) -> pd.Index:

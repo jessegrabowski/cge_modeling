@@ -280,7 +280,7 @@ class CGEModel:
             raise ValueError(f"Unknown dimension {dim!r}. Model dims are {list(self.coords)}.")
 
         if isinstance(self.coords[dim], pd.MultiIndex):
-            positions = positions_of_labels(self.coords[dim], labels)
+            positions = positions_of_labels(dim, self.coords[dim], labels)
             return positions if isinstance(positions, int) else positions.tolist()
 
         known_labels = list(self.coords[dim])
