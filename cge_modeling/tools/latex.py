@@ -21,7 +21,7 @@ from pytensor.xtensor.type import XTensorConstant
 from pytensor.xtensor.vectorization import XElemwise
 
 from cge_modeling.base.context import XTensorEquation
-from cge_modeling.base.primitives import upright_multiletter_name
+from cge_modeling.base.primitives import label_string, upright_multiletter_name
 
 if TYPE_CHECKING:
     from cge_modeling.base.cge import CGEModel
@@ -259,7 +259,7 @@ def latex_funcify_Index(op, node, inputs, model, **kwargs):
             raise NotImplementedError(
                 f"No LaTeX conversion for indexing {dim!r} by anything but a single label"
             )
-        label = model.coords[dim][int(index.data)]
+        label = label_string(model.coords[dim][int(index.data)])
         text = text.replace(free_dims.pop(dim), rf"\text{{{label}}}")
 
     return replace(term, text=text, free_dims=free_dims)

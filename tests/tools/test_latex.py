@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 import pytensor.xtensor.math as pxm
 import pytest
 
@@ -322,3 +323,13 @@ def test_unsupported_operations_name_the_equation_and_the_operation():
         NotImplementedError, match=r"'Beta'.*conversion for the given `Op`: betainc"
     ):
         equation_to_latex(beta, model)
+
+
+def test_a_grouped_label_prints_with_its_levels_joined():
+    accounts = pd.MultiIndex.from_tuples([("Factor", "Labor"), ("Activity", "Agr")])
+    with CGEModel(coords={"account": accounts}) as model:
+        Y = cm.Variable("Y", dims="account")
+        Z = cm.Variable("Z")
+        equation = cm.Equation("Labor income", Z, Y.isel(account=0))
+
+    assert equation_to_latex(equation, model) == r"Z = Y_{\text{Factor/Labor}}"

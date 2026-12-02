@@ -3,7 +3,7 @@ import re
 from abc import ABC
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 greeks = [
     "alpha",
@@ -42,13 +42,18 @@ SUPERSCRIPT_DECORATIONS = {"star": r"\star", "prime": r"\prime"}
 DECORATIONS = ACCENT_DECORATIONS | SUPERSCRIPT_DECORATIONS.keys()
 
 
+def label_string(label: Any) -> str:
+    """Return a coord label as text, joining the levels of a MultiIndex label with ``/``."""
+    return "/".join(map(str, label)) if isinstance(label, tuple) else str(label)
+
+
 def _pretty_print_dim_flags(s, dims, dim_vals):
     for dim in dims:
         dim_val = dim_vals.get(dim, None)
         if dim_val is None:
             continue
         pattern = f"<dim:{dim!s}>"
-        s = re.sub(pattern, str(dim_val), s)
+        s = re.sub(pattern, label_string(dim_val), s)
     return s
 
 
@@ -128,7 +133,7 @@ class ModelObject(ABC):
         idx_strs = []
         for dim in self.dims:
             dim_val = self.dim_vals.get(dim, None)
-            dim_val_text = "" if dim_val is None else "=\\text{" + str(dim_val) + "}"
+            dim_val_text = "" if dim_val is None else "=\\text{" + label_string(dim_val) + "}"
             idx_strs.append(f"{dim}{dim_val_text}")
 
         if len(idx_strs) == 0:

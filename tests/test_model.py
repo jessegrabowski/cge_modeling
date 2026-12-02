@@ -2,6 +2,7 @@ import copy
 import logging
 
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 import xarray.testing as xr_testing
@@ -917,3 +918,68 @@ def test_compute_deterministics_needs_a_deterministic():
 
     with pytest.raises(ValueError, match="The model has no deterministics"):
         cm.compute_deterministics(state, model=model)
+
+
+def multiindex_income_model():
+    accounts = pd.MultiIndex.from_tuples(
+        [("Factor", "Capital"), ("Factor", "Labor"), ("Activity", "Agr")],
+        names=["group", "account"],
+    )
+    coords = {"account": accounts}
+    with CGEModel(coords=coords) as model:
+        Y = cm.Variable("Y", dims="account")
+        A = cm.Parameter("A", dims="account")
+        cm.Equation("Income of <dim:account>", Y, 2.0 * A)
+    return model, coords
+
+
+def test_multiindex_coords_name_and_locate_labels_by_group():
+    model, coords = multiindex_income_model()
+
+    assert list(model.coords["account"].names) == ["account_group", "account_account"]
+    assert list(coords["account"].names) == ["group", "account"]
+    assert model.label_positions("account", "Factor") == [0, 1]
+    assert model.label_positions("account", ("Activity", "Agr")) == 2
+    assert model.unpacked_equation_names == [
+        "Income of Factor/Capital",
+        "Income of Factor/Labor",
+        "Income of Activity/Agr",
+    ]
+    assert model.copy().label_positions("account", "Factor") == [0, 1]
+
+
+def test_multiindex_coords_reach_simulation_results():
+    model, _ = multiindex_income_model()
+    state = model.calibrate({"A": np.array([1.0, 2.0, 3.0])})
+
+    result = model.simulate(state, final_delta_pct={"A": 1.1}, progressbar=False)
+
+    path = result["path"]["variables"]
+    assert {"account_group", "account_account"} <= set(path.coords)
+    np.testing.assert_allclose(
+        result["optimizer"]["variables"]["Y"].sel(account="Factor").isel(step=-1), [2.2, 4.4]
+    )
+
+
+def test_multiindex_level_names_are_prefixed_and_reserved():
+    accounts = pd.MultiIndex.from_tuples([("Factor", "Labor"), ("Activity", "Agr")], names=[0, 1])
+
+    with CGEModel(coords={"account": accounts}) as model:
+        with pytest.raises(ValueError, match="conflicts with a level of an existing dimension"):
+            cm.Variable("account_0", dims="account")
+
+    assert list(model.coords["account"].names) == ["account_0", "account_1"]
+
+
+def test_a_group_selects_on_a_model_variable_inside_an_equation():
+    model, _ = multiindex_income_model()
+    with model:
+        factor_income = cm.Variable("factor_income")
+        activity_income = cm.Variable("activity_income")
+        cm.Equation("Factor income", factor_income, model["Y"].sel(account="Factor").sum("account"))
+        cm.Equation("Activity income", activity_income, model["Y"].sel(account="Activity"))
+
+    state = model.calibrate({"A": np.array([1.0, 2.0, 5.0])})
+
+    np.testing.assert_allclose(state["variables"]["factor_income"], 6.0)
+    np.testing.assert_allclose(state["variables"]["activity_income"], 10.0)

@@ -4,7 +4,6 @@ import warnings
 
 from collections import defaultdict
 from collections.abc import Sequence
-from copy import deepcopy
 from typing import Any
 
 import numpy as np
@@ -16,7 +15,7 @@ from scipy.optimize import OptimizeResult
 from scipy.sparse.linalg import LinearOperator
 
 from cge_modeling.base.primitives import ModelObject
-from cge_modeling.base.utilities import flat_array_to_variable_dict
+from cge_modeling.base.utilities import flat_array_to_variable_dict, xarray_coords
 
 
 def get_node_level(node, level=0):
@@ -459,8 +458,7 @@ def list_of_array_to_idata(list_of_arrays: list, cge_model):
     parameters = cge_model.parameters
     n_variables = len(variables)
 
-    coords = cge_model.coords.copy()
-    coords.update({"step": range(len(list_of_arrays[0]))})
+    coords = xarray_coords({**cge_model.coords, "step": range(len(list_of_arrays[0]))})
 
     xr_var_dict = {
         obj.name: (("step", *obj.dims), list_of_arrays[i]) for i, obj in enumerate(variables)
@@ -532,11 +530,10 @@ def optimizer_result_to_dataset(
 
 
 def optimizer_result_to_idata(res, theta, initial_values, mod):
-    coords = deepcopy(mod.coords)
-    coords["step"] = [0, 1]
     result = flat_array_to_variable_dict(
-        np.r_[res.x, theta], mod.variables + mod.parameters, coords
+        np.r_[res.x, theta], mod.variables + mod.parameters, mod.coords
     )
+    coords = xarray_coords({**mod.coords, "step": [0, 1]})
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         optim_var_dict = {

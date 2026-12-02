@@ -8,6 +8,8 @@ from itertools import product
 from typing import Any, Literal, cast
 
 import numpy as np
+import pandas as pd
+import xarray as xr
 
 from better_optimize.configuration import MINIMIZE_CONFIGS
 
@@ -16,6 +18,7 @@ from cge_modeling.base.primitives import (
     Parameter,
     Variable,
     _pretty_print_dim_flags,
+    label_string,
 )
 
 _log = logging.getLogger(__name__)
@@ -38,11 +41,57 @@ def unpack_equation_name(
         dim_labels = dict(zip(dims, labels))
         element_name = _pretty_print_dim_flags(name, marked_dims, dim_labels)
         if unmarked_dims:
-            suffix = ", ".join(f"{dim}={dim_labels[dim]}" for dim in unmarked_dims)
+            suffix = ", ".join(f"{dim}={label_string(dim_labels[dim])}" for dim in unmarked_dims)
             element_name = f"{element_name} [{suffix}]"
         element_names.append(element_name)
 
     return element_names
+
+
+def dim_labels(dim: str, labels: Sequence[Any] | pd.Index) -> list[Any] | pd.MultiIndex:
+    """
+    Return the labels of ``dim`` as the model stores them: a list, or a MultiIndex whose level names start with
+    ``dim``, so that two dims never share a level name.
+    """
+    if not isinstance(labels, pd.MultiIndex):
+        return list(labels)
+    return labels.set_names(
+        [_level_name(dim, name, position) for position, name in enumerate(labels.names)]
+    )
+
+
+def _level_name(dim: str, name: Any, position: int) -> str:
+    if name is None:
+        return f"{dim}_level_{position}"
+    name = str(name)
+    return name if name.startswith(f"{dim}_") else f"{dim}_{name}"
+
+
+def positions_of_labels(labels: pd.Index, selection: Any) -> int | np.ndarray:
+    """
+    Return the positions of ``selection`` in ``labels``, where a leading part of a MultiIndex label selects every
+    label under it. A single label, or a group with one label in it, gives one position.
+    """
+    positions = pd.Series(np.arange(len(labels)), index=labels).loc[selection]
+    if np.ndim(positions) == 0:
+        return int(positions)
+    positions = positions.to_numpy()
+    if positions.size == 1 and not isinstance(selection, list):
+        return int(positions[0])
+    return positions
+
+
+def xarray_coords(coords: Mapping[str, Any]) -> xr.Coordinates:
+    """Return ``coords`` as xarray coordinates, with a MultiIndex coord and one coord per level for a MultiIndex."""
+    result = xr.Coordinates()
+    for dim, labels in coords.items():
+        dim_coords = (
+            xr.Coordinates.from_pandas_multiindex(labels, dim)
+            if isinstance(labels, pd.MultiIndex)
+            else xr.Coordinates({dim: list(labels)})
+        )
+        result = result.merge(dim_coords).coords
+    return result
 
 
 def ensure_input_is_sequence(x: Any) -> Sequence[Any]:
@@ -338,7 +387,7 @@ def create_final_param_dict(
 
 def make_indexed_name(obj: ModelObject) -> str:
     """Return the name of ``obj`` with its dim labels appended, joined by underscores."""
-    return "_".join([obj.name, *map(str, cast(dict[str, str], obj.dim_vals).values())])
+    return "_".join([obj.name, *map(label_string, cast(dict[str, str], obj.dim_vals).values())])
 
 
 def _validate_dims(obj: ModelObject, dims: list[str], on_unused_dim="raise") -> list[str]:

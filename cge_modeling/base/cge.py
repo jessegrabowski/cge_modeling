@@ -40,6 +40,7 @@ from cge_modeling.base.primitives import Deterministic, Parameter, Variable
 from cge_modeling.base.utilities import (
     _replace_dim_marker_with_dim_name,
     create_final_param_dict,
+    dim_labels,
     ensure_input_is_sequence,
     expand_obj_by_indices,
     flat_array_to_variable_dict,
@@ -47,8 +48,10 @@ from cge_modeling.base.utilities import (
     infer_object_shape_from_coords,
     make_flat_array_return_mask,
     make_indexed_name,
+    positions_of_labels,
     unpack_equation_name,
     variable_dict_to_flat_array,
+    xarray_coords,
 )
 from cge_modeling.compile.constants import (
     DEFAULT_STEP_METHOD,
@@ -133,9 +136,11 @@ class CGEModel:
 
     Parameters
     ----------
-    coords : dict of str to list of str, optional
-        Labels of each dimension, keyed by dimension name, such as ``{"sector": ["Agriculture", "Industry"]}``.
-        Default is None, which gives a model with no dimensions.
+    coords : dict of str to list or pandas.MultiIndex, optional
+        Labels of each dimension, keyed by dimension name, such as ``{"sector": ["Agriculture", "Industry"]}``. A
+        MultiIndex gives grouped labels, which select by a leading part such as ``"Factor"``, and its level names are
+        stored with the dimension name as a prefix, such as ``"account_group"``. Default is None, which gives a model
+        with no dimensions.
 
     Examples
     --------
@@ -154,8 +159,10 @@ class CGEModel:
         model.n_variables, model.n_equations  # (2, 2)
     """
 
-    def __init__(self, coords: dict[str, list[str]] | None = None):
-        self.coords: dict[str, list[str]] = {} if coords is None else coords
+    def __init__(self, coords: Mapping[str, Sequence[Any] | pd.MultiIndex] | None = None):
+        self.coords: dict[str, list[Any] | pd.MultiIndex] = {
+            dim: dim_labels(dim, labels) for dim, labels in (coords or {}).items()
+        }
 
         self._variables: dict[str, Variable] = {}
         self._parameters: dict[str, Parameter] = {}
@@ -226,12 +233,14 @@ class CGEModel:
         dim : str
             Name of a dimension in :attr:`coords`.
         labels : str or sequence of str
-            One label of ``dim``, or several.
+            One label of ``dim``, or several. On a MultiIndex dim, a leading part of a label, such as ``"Factor"``,
+            selects every label under it.
 
         Returns
         -------
         positions : int or list of int
-            The position of ``labels`` along ``dim``, or a list of positions when ``labels`` is a sequence.
+            The position of ``labels`` along ``dim``, or a list of positions when ``labels`` is a sequence or a group
+            with several labels in it.
 
         Examples
         --------
@@ -253,12 +262,16 @@ class CGEModel:
         if dim not in self.coords:
             raise ValueError(f"Unknown dimension {dim!r}. Model dims are {list(self.coords)}.")
 
-        dim_labels = list(self.coords[dim])
+        if isinstance(self.coords[dim], pd.MultiIndex):
+            positions = positions_of_labels(self.coords[dim], labels)
+            return positions if isinstance(positions, int) else positions.tolist()
+
+        known_labels = list(self.coords[dim])
 
         def position(label):
-            if label not in dim_labels:
-                raise KeyError(f"{label!r} is not a label of dimension {dim!r}: {dim_labels}.")
-            return dim_labels.index(label)
+            if label not in known_labels:
+                raise KeyError(f"{label!r} is not a label of dimension {dim!r}: {known_labels}.")
+            return known_labels.index(label)
 
         if isinstance(labels, str) or not isinstance(labels, Sequence | np.ndarray | pd.Index):
             return position(labels)
@@ -303,7 +316,7 @@ class CGEModel:
 
             extended.n_equations, model.n_equations  # (3, 2)
         """
-        clone = CGEModel(coords={dim: list(labels) for dim, labels in self.coords.items()})
+        clone = CGEModel(coords=self.coords)
 
         replacements = {}
         for obj in [*self.variables, *self.parameters]:
@@ -496,6 +509,14 @@ class CGEModel:
             )
         if name in self.coords:
             raise ValueError(f"Name {name!r} conflicts with an existing dimension name.")
+        level_names = [
+            level
+            for labels in self.coords.values()
+            if isinstance(labels, pd.MultiIndex)
+            for level in labels.names
+        ]
+        if name in level_names:
+            raise ValueError(f"Name {name!r} conflicts with a level of an existing dimension.")
 
     def _check_expression(self, label: str, expression: XTensorVariable) -> None:
         """Check that ``expression`` has only model dims and is built from this model's variables and parameters."""
@@ -1160,7 +1181,8 @@ class CGEModel:
 
         def group(objects: list[Variable] | list[Parameter]) -> xr.Dataset:
             return xr.Dataset(
-                {obj.name: (obj.dims, values[obj.name]) for obj in objects}, coords=self.coords
+                {obj.name: (obj.dims, values[obj.name]) for obj in objects},
+                coords=xarray_coords(self.coords),
             )
 
         return xr.DataTree.from_dict(
@@ -1988,8 +2010,8 @@ class CGEModel:
                 )
                 for name, value in zip(names, outputs, strict=True)
             },
-            coords={**self.coords, **batch_coords},
-        )
+            coords=xarray_coords(self.coords),
+        ).assign_coords(batch_coords)
 
         if not extend_tree:
             return deterministics
