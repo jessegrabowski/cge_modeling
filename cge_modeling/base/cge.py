@@ -1135,9 +1135,11 @@ class CGEModel:
         Returns
         -------
         out : Variable, Parameter, SharedVariable, TensorConstant, or list of them
-            The requested object when one name is given, otherwise the list of requested objects. Data are returned
-            as the shared variable that holds their value, so ``model.get(name).set_value(value)`` changes it. Data
-            frozen by :func:`~cge_modeling.freeze_data` are returned as constants.
+            The requested object when one name is given, otherwise the list of requested objects. Variables and
+            parameters are returned as their records, which hold dims and descriptions. Data are returned as the
+            shared variable that holds their value, so ``model.get(name).set_value(value)`` changes it. Data frozen by
+            :func:`~cge_modeling.freeze_data` are returned as constants. ``model[name]`` returns the symbolic
+            expression of any of them, for building equations and deterministics.
 
         Examples
         --------
