@@ -162,7 +162,8 @@ def _selected_positions(
             continue
         values = selection if isinstance(selection, list) else [selection]
         level_values = labels.get_level_values(level)
-        unknown = [value for value in values if value not in set(level_values)]
+        known_values = set(level_values)
+        unknown = [value for value in values if value not in known_values]
         if unknown:
             subject = (
                 f"{unknown[0]!r} is not a value"
