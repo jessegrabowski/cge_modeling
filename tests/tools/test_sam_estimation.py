@@ -1631,8 +1631,12 @@ def test_a_sam_selects_by_full_labels_and_by_level_name_onto_model_dims():
             lambda sam: sam.sel(row_account="Land"),
             r"'Land' is not a value of level 'row_account' of dimension 'row'",
         ),
+        (
+            lambda sam: sam.sel(row=[("Factor", "Capital"), ("Factor", "Land")]),
+            r"^\"\('Factor', 'Land'\) is not a label of dimension 'row'\.\"$",
+        ),
     ],
-    ids=["inner_label", "missing_label", "missing_level_value"],
+    ids=["inner_label", "missing_label", "missing_level_value", "missing_label_in_list"],
 )
 def test_a_sam_selection_of_unknown_labels_names_what_exists(select, message):
     with CGEModel():
