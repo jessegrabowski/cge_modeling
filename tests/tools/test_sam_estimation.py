@@ -1801,6 +1801,24 @@ def test_invalid_sam_declarations_in_a_model_raise(declare, error, message):
             declare()
 
 
+@pytest.mark.parametrize(
+    "taken_name, sam_name, message",
+    [
+        ("col", "sam", "'col' is taken"),
+        ("row_group", "sam", "'row_group' is taken"),
+        ("sam", "sam", "already has a variable, parameter, data or deterministic named 'sam'"),
+    ],
+    ids=["dim", "level", "sam_name"],
+)
+def test_a_sam_whose_names_clash_leaves_the_model_coords_unchanged(taken_name, sam_name, message):
+    with CGEModel() as model:
+        cm.Variable(taken_name)
+        with pytest.raises(ValueError, match=message):
+            SymbolicSAM(sam_name, data=five_account_sam())
+
+    assert model.coords == {}
+
+
 def test_a_sam_without_data_that_nothing_reads_does_not_block_the_model():
     prior = pd.DataFrame([[1.0, 2.0], [3.0, 4.0]], index=["a", "b"], columns=["a", "b"])
     with CGEModel() as model:

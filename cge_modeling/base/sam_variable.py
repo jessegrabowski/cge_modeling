@@ -10,7 +10,7 @@ import xarray as xr
 from pytensor.xtensor.type import XTensorVariable
 
 from cge_modeling.base.context import modelcontext
-from cge_modeling.base.utilities import dim_labels, locate_labels
+from cge_modeling.base.utilities import dim_labels, locate_labels, subject_with_verb
 
 if TYPE_CHECKING:
     from cge_modeling.base.cge import CGEModel
@@ -252,13 +252,15 @@ def register_sam(
             f"{type(name).__name__}. Build an estimation SymbolicSAM outside the model block"
         )
     model = modelcontext(model)
+    model._check_object_name(name)
+    new_coords: dict[str, list[Any] | pd.MultiIndex] = {}
     if data is not None and dims is None:
         if not extract_coords:
             raise ValueError(
                 "Pass dims, or extract_coords=True to take them from the data's labels"
             )
         dims, data_coords = _labeled_dims_and_coords(data)
-        _add_coords(model, data_coords)
+        new_coords = _new_coords(model, name, data_coords)
     if dims is None:
         raise ValueError("Pass dims, or data to take them from")
 
@@ -269,6 +271,7 @@ def register_sam(
         )
         values = values.astype(float)
 
+    model.coords.update(new_coords)
     matrix = model._register_data(
         name=name,
         value=values,
@@ -306,8 +309,13 @@ def _labeled_dims_and_coords(
     )
 
 
-def _add_coords(model: "CGEModel", coords: Mapping[str, pd.Index]) -> None:
-    """Add ``coords`` to the model's coords, after checking that every dim the model already has agrees."""
+def _new_coords(
+    model: "CGEModel", name: str, coords: Mapping[str, pd.Index]
+) -> dict[str, list[Any] | pd.MultiIndex]:
+    """
+    Return the coords of ``coords`` that ``model`` lacks, after checking that the dims it has agree and that the new
+    dims and their levels share no name with the SAM or the model's objects.
+    """
     labels_by_dim = {dim: dim_labels(dim, labels) for dim, labels in coords.items()}
     conflicting = [
         dim
@@ -318,6 +326,29 @@ def _add_coords(model: "CGEModel", coords: Mapping[str, pd.Index]) -> None:
         raise ValueError(
             f"The data's labels for {conflicting} differ from the model's coords for them"
         )
-    model.coords.update(
-        {dim: labels for dim, labels in labels_by_dim.items() if dim not in model.coords}
-    )
+
+    new_coords = {dim: labels for dim, labels in labels_by_dim.items() if dim not in model.coords}
+    new_names = [
+        *new_coords,
+        *(
+            level
+            for labels in new_coords.values()
+            if isinstance(labels, pd.MultiIndex)
+            for level in labels.names
+        ),
+    ]
+    object_names = {
+        name,
+        *model.variable_names,
+        *model.parameter_names,
+        *model.data_names,
+        *model.deterministic_names,
+    }
+    clashes = [new_name for new_name in new_names if new_name in object_names]
+    if clashes:
+        raise ValueError(
+            "The data would add dims or levels with names of the SAM or of model objects: "
+            f"{subject_with_verb(clashes, singular='is', plural='are')} taken. Rename the data's axes, or "
+            "pass dims"
+        )
+    return new_coords
