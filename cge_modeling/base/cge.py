@@ -51,6 +51,7 @@ from cge_modeling.base.utilities import (
     make_flat_array_return_mask,
     make_indexed_name,
     positions_of_labels,
+    subject_with_verb,
     unpack_equation_name,
     variable_dict_to_flat_array,
     xarray_coords,
@@ -339,13 +340,16 @@ class CGEModel:
         """Return an uncompiled copy of the model in which the data named in ``frozen_data`` are constants."""
         unknown = [name for name in frozen_data if name not in self._data]
         if unknown:
-            subject = f"{unknown[0]!r} is not" if len(unknown) == 1 else f"{unknown} are not"
-            raise ValueError(f"{subject} data of the model. Its data are {self.data_names}.")
+            raise ValueError(
+                f"{subject_with_verb(unknown, singular='is', plural='are')} not data of the model. Its data "
+                f"are {self.data_names}."
+            )
         unbound_names = self.unbound_data_names
         unbound = [name for name in frozen_data if name in unbound_names]
         if unbound:
-            subject = f"{unbound[0]!r} has" if len(unbound) == 1 else f"{unbound} have"
-            raise ValueError(f"{subject} no values to freeze.")
+            raise ValueError(
+                f"{subject_with_verb(unbound, singular='has', plural='have')} no values to freeze."
+            )
 
         clone = CGEModel(coords=self.coords)
 

@@ -81,6 +81,13 @@ def positions_of_labels(dim: str, labels: pd.Index, selection: Any) -> int | np.
     return positions
 
 
+def subject_with_verb(names: Sequence[Any], *, singular: str, plural: str) -> str:
+    """Return ``names`` followed by the verb that agrees with them: the one name quoted, or the list of several."""
+    if len(names) == 1:
+        return f"{names[0]!r} {singular}"
+    return f"{list(names)} {plural}"
+
+
 def locate_labels(dim: str, positions: pd.Series, selection: Any) -> Any:
     """Return ``positions.loc[selection]``, raising a KeyError that names the labels of ``dim`` it cannot find."""
     try:
