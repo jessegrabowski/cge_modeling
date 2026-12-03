@@ -659,9 +659,8 @@ class CGEModel:
 
         expression = as_xtensor(expression)
         self._check_expression(f"Deterministic {name!r}", expression)
-        if not list(explicit_graph_inputs([expression])) and not any(
-            isinstance(variable, SharedVariable) for variable in graph_inputs([expression])
-        ):
+        model_tensors = {obj.owner.inputs[0] for obj in self._model_objects.values()}
+        if not any(variable in model_tensors for variable in graph_inputs([expression])):
             raise ValueError(
                 f"Deterministic {name!r} uses no variables, parameters or data of the model."
             )

@@ -1850,9 +1850,11 @@ def test_a_deterministic_of_data_alone_repeats_over_every_state():
     )
 
     benchmark_income = cm.compute_deterministics(path, model=model)["benchmark_income"]
+    frozen_income = cm.compute_deterministics(path, model=cm.freeze_data(model))["benchmark_income"]
 
     assert benchmark_income.dims == ("step", "row")
     np.testing.assert_allclose(benchmark_income, [[3.0, 7.0]] * 3)
+    np.testing.assert_allclose(frozen_income, benchmark_income)
 
 
 def test_a_model_with_a_sam_without_data_cannot_compile_or_evaluate():
