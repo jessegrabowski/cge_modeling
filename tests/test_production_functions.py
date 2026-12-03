@@ -431,24 +431,21 @@ def test_a_sam_mask_drops_the_varieties_it_marks_absent():
     np.testing.assert_allclose(evaluate_residual(demand, objects, point), [0.0, 1.0])
 
 
-def test_a_mask_built_from_a_parameter_is_rejected():
-    with pytest.raises(ValueError, match="mask of K depends on variables or parameters"):
-        with CGEModel():
-            Y, P_Y, K, L = (cm.Variable(name) for name in ("Y", "P_Y", "K", "L"))
-            r, w, alpha, uses_capital = (
-                cm.Parameter(name) for name in ("r", "w", "alpha", "uses_capital")
-            )
-            CES(
-                "Block",
-                output=Y,
-                output_price=P_Y,
-                factors=[K, L],
-                factor_prices=[r, w],
-                factor_shares=[alpha],
-                tfp=1.0,
-                epsilon=0.5,
-                factor_mask=[uses_capital > 0, True],
-            )
+@pytest.mark.parametrize(
+    "factor_mask, message",
+    [
+        (
+            lambda: [cm.Parameter("uses_capital") > 0, True],
+            "mask of K depends on variables or parameters",
+        ),
+        (lambda: [capital_payment_cell(), True], "mask of K has dtype float64, not bool"),
+        (lambda: [True], "Expected one mask per factor"),
+    ],
+    ids=["parameter", "not_bool", "one_short"],
+)
+def test_an_invalid_mask_is_rejected(factor_mask, message):
+    with pytest.raises(ValueError, match=message):
+        two_factor_block("CES", lambda alpha: [alpha], factor_mask=factor_mask)
 
 
 def test_freeze_data_puts_the_mask_constant_into_the_equations():

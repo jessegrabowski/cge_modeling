@@ -312,7 +312,7 @@ def test_rename_onto_a_summed_dim_primes_the_bound_index():
     assert equation_to_latex(equation, model) == r"\sum_{i'} X_{i', i} = Y_{i}"
 
 
-def test_a_zero_share_guard_prints_as_the_expression_it_guards():
+def test_a_factor_mask_prints_as_the_expression_it_masks():
     with CGEModel() as model:
         Y, P, K, L = (cm.Variable(name) for name in ("Y", "P", "K", "L"))
         r, w, alpha, A, sigma = (cm.Parameter(name) for name in ("r", "w", "alpha", "A", "sigma"))
