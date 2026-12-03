@@ -1941,6 +1941,18 @@ class CGEModel:
                 f"n_path_steps must be a positive number of steps, got {n_path_steps}."
             )
 
+        shocked_data = [
+            name
+            for shocks in (final_values, final_delta, final_delta_pct)
+            for name in (shocks or {})
+            if name in self.data_names
+        ]
+        if shocked_data:
+            raise ValueError(
+                f"{subject_with_verb(shocked_data, singular='is', plural='are')} data, which a simulation "
+                "cannot shock. Change data with model.get(name).set_value(value) before simulating."
+            )
+
         solves_with_optimizer = use_optimizer or (
             use_path_approximation and solve_every is not None
         )
@@ -2014,18 +2026,6 @@ class CGEModel:
                     f"initial_state is not an equilibrium: its sum of squared residuals is {squared_error:.3e}, above "
                     f"equilibrium_tol={equilibrium_tol:g}."
                 )
-
-        shocked_data = [
-            name
-            for shocks in (final_values, final_delta, final_delta_pct)
-            for name in (shocks or {})
-            if name in self.data_names
-        ]
-        if shocked_data:
-            raise ValueError(
-                f"{shocked_data} are data, which a simulation cannot shock. Change them with "
-                "model.get(name).set_value(value) before simulating."
-            )
 
         initial_values = deepcopy(x0_var_param)
         final_param_dict = create_final_param_dict(

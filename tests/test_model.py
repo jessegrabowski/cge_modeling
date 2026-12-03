@@ -1,5 +1,6 @@
 import copy
 import logging
+import pickle
 
 import numpy as np
 import pandas as pd
@@ -951,12 +952,20 @@ def test_setting_a_data_value_changes_the_compiled_system_without_recompiling():
 
 
 @pytest.mark.parametrize("shock", ["final_values", "final_delta", "final_delta_pct"])
-def test_a_simulation_cannot_shock_data(shock):
+def test_a_simulation_cannot_shock_data(shock, tmp_path):
     model = sam_scaled_model()
     state = {"Y": np.array([2.0, 3.0]), "A": np.array([1.0, 1.0])}
+    (tmp_path / "saved.pkl").write_bytes(pickle.dumps({"saved": True}))
 
-    with pytest.raises(ValueError, match=r"\['sam'\] are data, which a simulation cannot shock"):
-        model.simulate(state, **{shock: {"sam": np.ones((2, 2))}}, progressbar=False)
+    with pytest.raises(ValueError, match="'sam' is data, which a simulation cannot shock"):
+        model.simulate(
+            state,
+            **{shock: {"sam": np.ones((2, 2))}},
+            simulation_name="saved",
+            output_path=str(tmp_path),
+            progressbar=False,
+        )
+    assert model.f_system is None
 
 
 def test_copy_gives_data_their_own_value_and_shape():
