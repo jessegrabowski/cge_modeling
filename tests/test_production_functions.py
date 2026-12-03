@@ -299,10 +299,25 @@ def test_cet_block_holds_at_the_unit_revenue_and_on_the_frontier():
     np.testing.assert_allclose(frontier, X_value)
 
 
+def capital_payment_cell():
+    payments = pd.DataFrame(
+        [[0.0], [5.0]],
+        index=pd.Index(["Capital", "Labor"], name="factor"),
+        columns=pd.Index(["Block"], name="activity"),
+    )
+    sam = SymbolicSAM("sam", data=payments)
+    return sam.sel(factor="Capital", activity="Block")
+
+
+def empty_capital_cell_mask():
+    return [capital_payment_cell().ne(0.0), True]
+
+
 def two_factor_block(block, factor_shares, factor_mask=None):
     with CGEModel() as model:
         Y, P_Y, K, L = (cm.Variable(name) for name in ("Y", "P_Y", "K", "L"))
         alpha, r, w = (cm.Parameter(name) for name in ("alpha", "r", "w"))
+        factor_mask = None if factor_mask is None else factor_mask()
         factor_inputs = {
             "output": Y,
             "output_price": P_Y,
@@ -333,9 +348,12 @@ def two_factor_block(block, factor_shares, factor_mask=None):
     return model
 
 
+@pytest.mark.parametrize(
+    "factor_mask", [lambda: [False, True], empty_capital_cell_mask], ids=["constant", "sam"]
+)
 @pytest.mark.parametrize("block", ["CobbDouglas", "CES", "CET"])
-def test_an_absent_factor_gives_zero_quantity_with_finite_derivatives(block):
-    model = two_factor_block(block, lambda alpha: [alpha], factor_mask=[False, True])
+def test_an_absent_factor_gives_zero_quantity_with_finite_derivatives(block, factor_mask):
+    model = two_factor_block(block, lambda alpha: [alpha], factor_mask=factor_mask)
     system, variables, parameters = xtensor_cge_primitives_to_pytensor(model)
     *inputs, x_step = path_tangent(system, variables, parameters, vectorize_jacobian=False)
     f_tangent = pytensor.function(inputs, x_step)
@@ -348,7 +366,20 @@ def test_an_absent_factor_gives_zero_quantity_with_finite_derivatives(block):
     np.testing.assert_allclose(model.f_system(x, theta), 0.0, atol=1e-12)
     assert np.isfinite(model.f_jac(x, theta)).all()
     x_step = f_tangent(x, theta, theta_step)
+    assert np.isfinite(x_step).all()
     assert x_step[[variable.name for variable in model.variables].index("K")] == 0.0
+
+
+@pytest.mark.parametrize("block", ["CES", "CET"])
+def test_an_empty_sam_cell_calibrates_to_a_zero_share(block):
+    model = two_factor_block(block, lambda alpha: [alpha], factor_mask=empty_capital_cell_mask)
+
+    state = cm.freeze_data(model).calibrate(
+        {"Y": 1.0, "P_Y": 1.0, "K": 0.0, "L": 1.0, "r": 1.0, "w": 1.0}
+    )
+
+    assert state["converged"]
+    np.testing.assert_allclose(state["parameters"]["alpha"], 0.0, atol=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -361,7 +392,9 @@ def test_an_absent_factor_gives_zero_quantity_with_finite_derivatives(block):
     ],
 )
 def test_the_mask_drops_a_factor_whose_share_is_nonzero(block, relation):
-    model = two_factor_block(block, lambda alpha: [alpha, 1 - alpha], factor_mask=[False, True])
+    model = two_factor_block(
+        block, lambda alpha: [alpha, 1 - alpha], factor_mask=lambda: [False, True]
+    )
     point = {"Y": 1.0, "P_Y": 1.0, "K": 0.5, "L": 1.0, "alpha": 0.3, "r": 2.0, "w": 1.0}
     objects = {name: model[name] for name in point}
 
@@ -419,27 +452,7 @@ def test_a_mask_built_from_a_parameter_is_rejected():
 
 
 def test_freeze_data_puts_the_mask_constant_into_the_equations():
-    payments = pd.DataFrame(
-        [[0.0], [5.0]],
-        index=pd.Index(["Capital", "Labor"], name="factor"),
-        columns=pd.Index(["Block"], name="activity"),
-    )
-    with CGEModel() as model:
-        Y, P_Y, K, L = (cm.Variable(name) for name in ("Y", "P_Y", "K", "L"))
-        r, w, alpha = (cm.Parameter(name) for name in ("r", "w", "alpha"))
-        sam = SymbolicSAM("sam", data=payments)
-        uses_capital = sam.sel(factor="Capital", activity="Block").ne(0.0)
-        CES(
-            "Block",
-            output=Y,
-            output_price=P_Y,
-            factors=[K, L],
-            factor_prices=[r, w],
-            factor_shares=[alpha],
-            tfp=1.0,
-            epsilon=0.5,
-            factor_mask=[uses_capital, True],
-        )
+    model = two_factor_block("CES", lambda alpha: [alpha], factor_mask=empty_capital_cell_mask)
 
     def shared_inputs(model):
         residual = model._xtensor_equations["Block: demand for K"].residual
