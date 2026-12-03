@@ -1786,6 +1786,7 @@ def test_a_selection_that_keeps_several_labels_must_match_a_model_dim(select, me
             "both named 'acct'",
         ),
         (lambda: SymbolicSAM(five_account_sam()), TypeError, "its name must be a str"),
+        (lambda: SymbolicSAM(prior=five_account_sam()), TypeError, "takes no 'prior'"),
     ],
     ids=[
         "no_dims",
@@ -1793,6 +1794,7 @@ def test_a_selection_that_keeps_several_labels_must_match_a_model_dim(select, me
         "conflicting_coords",
         "one_name_for_both_axes",
         "estimation_call",
+        "estimation_keyword",
     ],
 )
 def test_invalid_sam_declarations_in_a_model_raise(declare, error, message):

@@ -921,6 +921,15 @@ class SymbolicSAM:
         model = kwargs.get("model", args[3] if len(args) > 3 else None)
         if not (args or kwargs) or (model is None and not model_stack.get()):
             return super().__new__(cls)
+        estimation_keywords = [
+            keyword for keyword in ("prior", "index_column") if keyword in kwargs
+        ]
+        if estimation_keywords:
+            raise TypeError(
+                f"Inside a model, SymbolicSAM(name, data=...) declares a SAM, which takes no "
+                f"{' or '.join(map(repr, estimation_keywords))}. Build an estimation SymbolicSAM outside the model "
+                "block"
+            )
         return register_sam(*args, **kwargs)
 
     def __init__(self, prior: IntoDataFrame | xr.DataArray, index_column: str | None = None):
