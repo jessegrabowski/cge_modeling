@@ -5,6 +5,7 @@ import pytest
 
 from cge_modeling import CGEModel
 from cge_modeling import model as cm
+from cge_modeling.production_functions import CES
 from cge_modeling.tools.latex import equation_to_latex
 from cge_modeling.tools.sam_estimation import SymbolicSAM
 from tests.utilities.models import (
@@ -309,6 +310,26 @@ def test_rename_onto_a_summed_dim_primes_the_bound_index():
         equation = cm.Equation("Capture", X.sum("i").rename(j="i"), Y)
 
     assert equation_to_latex(equation, model) == r"\sum_{i'} X_{i', i} = Y_{i}"
+
+
+def test_a_zero_share_guard_prints_as_the_expression_it_guards():
+    with CGEModel() as model:
+        Y, P, K, L = (cm.Variable(name) for name in ("Y", "P", "K", "L"))
+        r, w, alpha, A, sigma = (cm.Parameter(name) for name in ("r", "w", "alpha", "A", "sigma"))
+        CES(
+            "Value added",
+            output=Y,
+            output_price=P,
+            factors=[K, L],
+            factor_prices=[r, w],
+            factor_shares=[alpha],
+            tfp=A,
+            epsilon=sigma,
+        )
+
+    assert equation_to_latex(model._xtensor_equations["Value added: demand for K"], model) == (
+        r"r \cdot K = \frac{r \cdot Y}{A} \left(\frac{\alpha \cdot P \cdot A}{r}\right)^{\sigma}"
+    )
 
 
 def test_a_switch_prints_as_cases():

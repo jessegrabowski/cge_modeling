@@ -3,15 +3,22 @@ from functools import reduce
 from operator import add, mul
 from typing import TYPE_CHECKING
 
+import numpy as np
+
+from pytensor.graph.traversal import explicit_graph_inputs
+from pytensor.xtensor import as_xtensor
+from pytensor.xtensor.math import where
 from pytensor.xtensor.type import XTensorVariable
 
 from cge_modeling.base.context import XTensorEquation, modelcontext
 from cge_modeling.model import Equation
+from cge_modeling.tools.latex import PRINTS_TRUE_BRANCH
 
 if TYPE_CHECKING:
     from cge_modeling.base.cge import CGEModel
 
 EquationSpec = tuple[str, XTensorVariable, XTensorVariable]
+FactorMask = bool | XTensorVariable
 
 
 def _check_one_per_factor(factors: Sequence[XTensorVariable], **per_factor: Sequence) -> None:
@@ -82,6 +89,29 @@ def _quantity_spec(
     return (f"{name}: {relation} {quantity.name}", price * quantity, value)
 
 
+def _factor_masks(
+    factors: Sequence[XTensorVariable], factor_mask: Sequence[FactorMask] | None
+) -> list[XTensorVariable]:
+    """Return one boolean xtensor per factor, true where the factor is present."""
+    if factor_mask is None:
+        factor_mask = [True] * len(factors)
+    _check_one_per_factor(factors, mask=factor_mask)
+    return [_as_mask(factor, mask) for factor, mask in zip(factors, factor_mask, strict=True)]
+
+
+def _as_mask(factor: XTensorVariable, mask: FactorMask) -> XTensorVariable:
+    if not isinstance(mask, XTensorVariable):
+        return as_xtensor(np.asarray(mask, dtype=bool))
+    if list(explicit_graph_inputs([mask])):
+        raise ValueError(
+            f"The mask of {factor.name} depends on variables or parameters. Build masks from data, such as a "
+            "selection of a SymbolicSAM, which no shock can change."
+        )
+    if mask.type.dtype != "bool":
+        raise ValueError(f"The mask of {factor.name} has dtype {mask.type.dtype}, not bool.")
+    return mask
+
+
 def _ces_quantity_specs(
     name: str,
     relation: str,
@@ -90,19 +120,40 @@ def _ces_quantity_specs(
     quantities: Sequence[XTensorVariable],
     prices: Sequence[XTensorVariable],
     shares: Sequence[XTensorVariable | float],
+    present: Sequence[XTensorVariable],
     tfp: XTensorVariable | float,
     epsilon: XTensorVariable | float,
 ) -> list[EquationSpec]:
-    return [
-        _quantity_spec(
-            name=name,
-            relation=relation,
-            quantity=quantity,
-            price=price,
-            value=price * output / tfp * (share * output_price * tfp / price) ** epsilon,
+    """Write one value-form CES quantity equation per share, with zero value where the quantity is not present."""
+    specs = []
+    for quantity, price, share, is_present in zip(quantities, prices, shares, present, strict=True):
+        value = price * output / tfp * (share * output_price * tfp / price) ** epsilon
+        specs.append(
+            _quantity_spec(
+                name=name,
+                relation=relation,
+                quantity=quantity,
+                price=price,
+                value=_where_present(is_present, value, 0.0),
+            )
         )
-        for quantity, price, share in zip(quantities, prices, shares, strict=True)
-    ]
+    return specs
+
+
+def _cobb_douglas_term(
+    factor: XTensorVariable, share: XTensorVariable | float, is_present: XTensorVariable
+) -> XTensorVariable:
+    """Return ``factor ** share``, which is one where the factor is not present."""
+    return _where_present(is_present, factor**share, 1.0)
+
+
+def _where_present(
+    is_present: XTensorVariable, value: XTensorVariable | float, fallback: float
+) -> XTensorVariable:
+    """Return ``value`` where ``is_present`` and ``fallback`` elsewhere, printed in LaTeX as ``value``."""
+    guarded = where(is_present, value, fallback)
+    setattr(guarded.tag, PRINTS_TRUE_BRANCH, True)
+    return guarded
 
 
 def _check_without_factor_dim(factor_dim: str, **objects: XTensorVariable) -> None:
@@ -122,6 +173,7 @@ def CobbDouglas(
     factor_prices: Sequence[XTensorVariable],
     factor_shares: Sequence[XTensorVariable | float],
     tfp: XTensorVariable | float,
+    factor_mask: Sequence[FactorMask] | None = None,
     model: "CGEModel | None" = None,
 ) -> tuple[XTensorEquation, ...]:
     r"""
@@ -143,9 +195,14 @@ def CobbDouglas(
         The factors :math:`X_i`, which must be model objects, and their prices :math:`P_i`, in matching order.
     factor_shares : sequence of XTensorVariable or float
         The shares :math:`\alpha_i`, one per factor. With one share fewer than factors, the last share is one
-        minus the sum of the others.
+        minus the sum of the others. A share of zero does not mark an absent factor. Declare absent factors with
+        ``factor_mask``.
     tfp : XTensorVariable or float
         Total factor productivity :math:`A`.
+    factor_mask : sequence of bool or XTensorVariable, optional
+        Whether each factor is present, one entry per factor, as a bool or a boolean mask over the factor's dims built
+        from data, such as ``sam.sel(...).ne(0)``. An absent factor has zero demand and drops out of the technology.
+        Default is None, which marks every factor present.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -188,9 +245,14 @@ def CobbDouglas(
     model = modelcontext(model)
     _check_factors_named(factors)
     factor_shares = _complete_factor_shares(factors, factor_prices, factor_shares)
+    present = _factor_masks(factors, factor_mask)
 
     technology = tfp * reduce(
-        mul, [factor**share for factor, share in zip(factors, factor_shares, strict=True)]
+        mul,
+        [
+            _cobb_douglas_term(factor, share, is_present)
+            for factor, share, is_present in zip(factors, factor_shares, present, strict=True)
+        ],
     )
     demands = [
         _quantity_spec(
@@ -198,9 +260,11 @@ def CobbDouglas(
             relation="demand for",
             quantity=factor,
             price=price,
-            value=share * output * output_price,
+            value=_where_present(is_present, share * output * output_price, 0.0),
         )
-        for factor, price, share in zip(factors, factor_prices, factor_shares, strict=True)
+        for factor, price, share, is_present in zip(
+            factors, factor_prices, factor_shares, present, strict=True
+        )
     ]
     return _register_equations(model, [(name, output, technology), *demands])
 
@@ -215,6 +279,7 @@ def CES(
     factor_shares: Sequence[XTensorVariable | float],
     tfp: XTensorVariable | float,
     epsilon: XTensorVariable | float,
+    factor_mask: Sequence[FactorMask] | None = None,
     model: "CGEModel | None" = None,
 ) -> tuple[XTensorEquation, ...]:
     r"""
@@ -240,11 +305,16 @@ def CES(
         The factors :math:`X_i`, which must be model objects, and their prices :math:`P_i`, in matching order.
     factor_shares : sequence of XTensorVariable or float
         The shares :math:`\alpha_i`, one per factor. With one share fewer than factors, the last share is one
-        minus the sum of the others.
+        minus the sum of the others. A share of zero does not mark an absent factor. Declare absent factors with
+        ``factor_mask``.
     tfp : XTensorVariable or float
         Total factor productivity :math:`A`.
     epsilon : XTensorVariable or float
         Elasticity of substitution :math:`\epsilon`.
+    factor_mask : sequence of bool or XTensorVariable, optional
+        Whether each factor is present, one entry per factor, as a bool or a boolean mask over the factor's dims built
+        from data, such as ``sam.sel(...).ne(0)``. An absent factor has zero demand. Default is None, which marks
+        every factor present.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -302,6 +372,7 @@ def CES(
         quantities=factors,
         prices=factor_prices,
         shares=factor_shares,
+        present=_factor_masks(factors, factor_mask),
         tfp=tfp,
         epsilon=epsilon,
     )
@@ -318,6 +389,7 @@ def CET(
     product_shares: Sequence[XTensorVariable | float],
     tfp: XTensorVariable | float,
     omega: XTensorVariable | float,
+    product_mask: Sequence[FactorMask] | None = None,
     model: "CGEModel | None" = None,
 ) -> tuple[XTensorEquation, ...]:
     r"""
@@ -345,11 +417,17 @@ def CET(
         The products :math:`X_i`, which must be model objects, and their prices :math:`P_i`, in matching order.
     product_shares : sequence of XTensorVariable or float
         The shares :math:`\alpha_i`, one per product. With one share fewer than products, the last share is one
-        minus the sum of the others.
+        minus the sum of the others. A share of zero does not mark an absent product. Declare absent products with
+        ``product_mask``. Supply grows without bound as a share falls toward zero, so every present product needs
+        a positive share.
     tfp : XTensorVariable or float
         Scale of the frontier :math:`A`.
     omega : XTensorVariable or float
         Elasticity of transformation :math:`\Omega`, which is positive.
+    product_mask : sequence of bool or XTensorVariable, optional
+        Whether each product is present, one entry per product, as a bool or a boolean mask over the product's dims
+        built from data, such as ``sam.sel(...).ne(0)``. An absent product has zero supply, and its share is not used.
+        Default is None, which marks every product present.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -406,6 +484,7 @@ def CET(
         quantities=products,
         prices=product_prices,
         shares=product_shares,
+        present=_factor_masks(products, product_mask),
         tfp=tfp,
         epsilon=-omega,
     )
@@ -423,6 +502,7 @@ def DixitStiglitz(
     epsilon: XTensorVariable | float,
     factor_share: XTensorVariable | float = 1.0,
     tfp: XTensorVariable | float = 1.0,
+    factor_mask: FactorMask | None = None,
     model: "CGEModel | None" = None,
 ) -> tuple[XTensorEquation, ...]:
     r"""
@@ -453,8 +533,13 @@ def DixitStiglitz(
         Elasticity of substitution :math:`\epsilon`.
     factor_share : XTensorVariable or float, optional
         The shares :math:`\alpha_i`. Default is 1, which with the default ``tfp`` gives the elasticity-only form.
+        A share of zero does not mark an absent variety. Declare absent varieties with ``factor_mask``.
     tfp : XTensorVariable or float, optional
         Total factor productivity :math:`A`. Default is 1.
+    factor_mask : bool or XTensorVariable, optional
+        Whether each variety is present, as a bool or a boolean mask over the dims of ``factor`` built from data, such
+        as ``sam.sel(...).ne(0)``. An absent variety has zero demand. Default is None, which marks every variety
+        present.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -503,6 +588,7 @@ def DixitStiglitz(
         quantities=[factor],
         prices=[factor_price],
         shares=[factor_share],
+        present=_factor_masks([factor], None if factor_mask is None else [factor_mask]),
         tfp=tfp,
         epsilon=epsilon,
     )
@@ -519,6 +605,7 @@ def Leontief(
     factor_prices: Sequence[XTensorVariable],
     factor_shares: Sequence[XTensorVariable | float],
     factor_dim: str | Sequence[str | None] | None = None,
+    factor_mask: Sequence[FactorMask] | None = None,
     model: "CGEModel | None" = None,
 ) -> tuple[XTensorEquation, ...]:
     r"""
@@ -549,6 +636,10 @@ def Leontief(
         ``X(i, j)`` and energy inputs ``X_E(k, j)`` enter one block as ``factors=[X, X_E]`` and
         ``factor_dim=["i", "k"]``. Every dim of a factor cost that is not summed must be a dim of the output.
         Default is None, for factors that each enter as one input.
+    factor_mask : sequence of bool or XTensorVariable, optional
+        Whether each factor is present, one entry per factor, as a bool or a boolean mask over the factor's dims built
+        from data, such as ``sam.sel(...).ne(0)``. An absent factor has zero demand. Default is None, which marks
+        every factor present.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -618,8 +709,10 @@ def Leontief(
             relation="demand for",
             quantity=factor,
             price=price,
-            value=price * share * output,
+            value=_where_present(is_present, price * share * output, 0.0),
         )
-        for factor, price, share in zip(factors, factor_prices, factor_shares, strict=True)
+        for factor, price, share, is_present in zip(
+            factors, factor_prices, factor_shares, _factor_masks(factors, factor_mask), strict=True
+        )
     ]
     return _register_equations(model, [(name, output_value, reduce(add, factor_costs)), *demands])
