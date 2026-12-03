@@ -90,11 +90,10 @@ class SAMVariable(XTensorVariable):
         for dim, dim_selections in selections_by_dim.items():
             positions = _selected_positions(dim, _as_index(coords[dim]), dim_selections)
             keeps_a_list = any(isinstance(selection, list) for _, selection in dim_selections)
-            if np.ndim(positions) == 0 or (positions.size == 1 and not keeps_a_list):
-                indexers[dim] = int(np.asarray(positions).item())
-                continue
-
             if dim not in dims:
+                if positions.size == 1 and not keeps_a_list:
+                    indexers[dim] = int(positions.iloc[0])
+                    continue
                 raise ValueError(
                     f"The selection on {dim!r} keeps several labels. Map it onto a model dim with "
                     f"dims={{{dim!r}: ...}}"
@@ -155,8 +154,8 @@ def _selections_by_dim(
 
 def _selected_positions(
     dim: str, labels: pd.Index, dim_selections: list[tuple[str | None, Any]]
-) -> Any:
-    """Return the positions the selections on ``dim`` keep, indexed by the labels they keep."""
+) -> pd.Series:
+    """Return the positions the selections on ``dim`` keep, in selection order, indexed by their full labels."""
     positions = pd.Series(np.arange(len(labels)), index=labels)
     for level, selection in dim_selections:
         if level is None:
@@ -179,9 +178,10 @@ def _selected_positions(
         if level is None:
             positions = locate_labels(dim, positions, selection)
 
-    if np.ndim(positions) != 0 and positions.size == 0:
+    kept = np.atleast_1d(np.asarray(positions)).astype(int)
+    if kept.size == 0:
         raise ValueError(f"The selections on {dim!r} keep no labels.")
-    return positions
+    return pd.Series(kept, index=labels[kept])
 
 
 def _without_shared_levels(labels: pd.Index) -> pd.Index:

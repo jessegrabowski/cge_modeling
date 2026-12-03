@@ -1578,8 +1578,16 @@ def test_a_group_with_one_account_selects_like_a_single_label():
     np.testing.assert_allclose(household_capital.eval(), 7.0)
 
 
-def test_a_sam_selects_by_full_labels_and_by_level_name_onto_flat_model_dims():
-    with CGEModel(coords={"factor": ["Labor", "Capital"], "sector": ["Svc", "Agr"]}):
+def test_a_sam_selects_by_full_labels_and_by_level_name_onto_model_dims():
+    factor_accounts = pd.MultiIndex.from_tuples([("Factor", "Labor"), ("Factor", "Capital")])
+    with CGEModel(
+        coords={
+            "factor": ["Labor", "Capital"],
+            "sector": ["Svc", "Agr"],
+            "institution": ["Households"],
+            "factor_account": factor_accounts,
+        }
+    ):
         sam = SymbolicSAM("sam", data=five_account_sam())
         by_tuples = sam.sel(
             row=[("Factor", "Capital"), ("Factor", "Labor")],
@@ -1592,8 +1600,16 @@ def test_a_sam_selects_by_full_labels_and_by_level_name_onto_flat_model_dims():
             dims={"row_group": "factor", "col_group": "sector"},
         )
         capital = sam.sel(row_account="Capital", col="Activity", dims={"col": "sector"})
+        onto_grouped_dim = sam.sel(
+            row="Factor", col=("Activity", "Agr"), dims={"row": "factor_account"}
+        )
+        one_institution = sam.sel(
+            row="Institution", col=("Factor", "Capital"), dims={"row": "institution"}
+        )
 
     np.testing.assert_allclose(by_tuples.eval(), [20.0, 30.0])
+    np.testing.assert_allclose(onto_grouped_dim.eval(), [20.0, 30.0])
+    assert one_institution.type.dims == ("institution",)
     assert by_levels.type.dims == ("factor", "sector")
     np.testing.assert_allclose(by_levels.eval(), [[50.0, 20.0], [0.0, 30.0]])
     np.testing.assert_allclose(capital.eval(), [0.0, 30.0])
@@ -1723,8 +1739,14 @@ def test_a_sam_takes_dims_and_coords_from_a_dataarray():
             ),
             r"several selections onto \['sector'\]",
         ),
+        (
+            lambda sam: sam.sel(
+                row=("Factor", "Capital"), col="Institution", dims={"col": "sector"}
+            ),
+            r"missing \['Agr', 'Svc'\], extra \['Households'\]",
+        ),
     ],
-    ids=["no_model_dim", "mismatched_labels", "unselected_dim", "one_dim_twice"],
+    ids=["no_model_dim", "mismatched_labels", "unselected_dim", "one_dim_twice", "one_label"],
 )
 def test_a_selection_that_keeps_several_labels_must_match_a_model_dim(select, message):
     with CGEModel(coords={"sector": ["Agr", "Svc"]}):
