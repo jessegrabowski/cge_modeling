@@ -125,6 +125,59 @@ def Parameter(
     )
 
 
+def freeze_data(model: CGEModel, *, var_names: str | Sequence[str] | None = None) -> CGEModel:
+    """
+    Return an uncompiled copy of ``model`` in which data, such as the matrix of a SAM, are constants.
+
+    The compiler folds constants, so expressions that only read data are computed once, and a mask that is the same
+    everywhere drops the branch it excludes. A model with unfrozen data compiles its own functions, because its data
+    can change, while frozen models with the same data reuse each other's compiled functions. Frozen data cannot be
+    changed with ``set_value``, and data declared on the copy afterward are not frozen.
+
+    Parameters
+    ----------
+    model : CGEModel
+        The model whose data to freeze. It is left unchanged.
+    var_names : str or sequence of str, optional
+        Names of the data to freeze. Default is None, which freezes all of them.
+
+    Returns
+    -------
+    frozen : CGEModel
+        A copy of ``model`` with the named data as constants.
+
+    Examples
+    --------
+    Freeze the matrix of a SAM declared in a model:
+
+    .. code-block:: python
+
+        import pandas as pd
+
+        import cge_modeling as cm
+
+        accounts = ["Labor", "Firms", "Households"]
+        prior = pd.DataFrame([[0.0, 100.0, 0.0],
+                              [0.0, 0.0, 120.0],
+                              [90.0, 15.0, 0.0]],
+                             index=accounts,
+                             columns=accounts)
+
+        with cm.CGEModel() as model:
+            sam = cm.SymbolicSAM("sam", data=prior)
+            wage_bill = cm.Variable("wage_bill")
+            cm.Equation("Wage bill", wage_bill, sam.sel(row="Labor", col="Firms"))
+
+        frozen = cm.freeze_data(model)
+        frozen.get("sam")  # a constant, which has no set_value
+    """
+    if var_names is None:
+        var_names = model.data_names
+    elif isinstance(var_names, str):
+        var_names = [var_names]
+    return model._copy(frozen_data=var_names)
+
+
 def Equation(name: str, lhs: Any, rhs: Any, *, model: CGEModel | None = None) -> XTensorEquation:
     """
     Register the equation ``lhs = rhs`` on a :class:`~cge_modeling.base.cge.CGEModel`.

@@ -21,6 +21,7 @@ Model components
     Equation
     Deterministic
     compute_deterministics
+    freeze_data
 
 Compile cache
 -------------

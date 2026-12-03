@@ -7,6 +7,8 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec
 
+from cge_modeling import CGEModel
+from cge_modeling import model as cm
 from cge_modeling.plotting import (
     _compute_bar_data,
     _plot_one_bar,
@@ -406,3 +408,26 @@ def test_plot_bar_draws_variables_together_into_the_given_axis(cge_model):
 
     assert returned is fig
     assert [label.get_text() for label in axis.get_xticklabels()] == ["r", "w", "income"]
+
+
+@pytest.mark.usefixtures("auto_close_all_figures")
+def test_plot_areas_labels_grouped_coords_by_their_joined_levels():
+    accounts = pd.MultiIndex.from_tuples([("Factor", "Capital"), ("Factor", "Labor")])
+    with CGEModel(coords={"account": accounts}) as model:
+        Y = cm.Variable("Y", dims="account")
+        A = cm.Parameter("A", dims="account")
+        cm.Equation("Income of <dim:account>", Y, 2.0 * A)
+    state = model.calibrate({"A": np.array([1.0, 2.0])})
+    idata = model.simulate(state, final_delta_pct={"A": 1.1}, progressbar=False)
+    _, axes = plt.subplots(1, 2)
+
+    plot_areas(
+        idata,
+        {"Y": np.array([2.0, 4.0])},
+        model,
+        var_names=["Y"],
+        rename_dict={"Factor/Capital": "Capital"},
+        ax=axes,
+    )
+
+    assert {text.get_text() for text in axes[0].texts} == {"Capital", "Factor/Labor"}

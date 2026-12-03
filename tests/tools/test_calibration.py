@@ -1,9 +1,11 @@
 import numpy as np
+import pytensor.xtensor.math as pxm
 import pytest
 
 from cge_modeling import CGEModel
 from cge_modeling import model as cm
 from cge_modeling.tools.calibration import (
+    UndeterminedBlockError,
     calibrate_entries,
     compile_calibration_system,
     solve_order,
@@ -75,6 +77,26 @@ def test_calibrate_names_the_block_it_cannot_solve():
 
     with pytest.raises(ValueError, match=r"Could not solve \['Square'\] for \['x'\]"):
         calibrate_entries(system, data={"a": -1.0}, initial_values={}, max_iter=100)
+
+
+def test_calibrate_rejects_a_block_whose_equations_do_not_depend_on_its_unknown():
+    with CGEModel() as model:
+        x = cm.Variable("x")
+        switch, level, other = cm.Parameter("switch"), cm.Parameter("level"), cm.Parameter("other")
+        cm.Equation("Switched", level, pxm.where(switch > 0, x, 0.0))
+        cm.Equation("Consistency", level, other)
+    system = compile_calibration_system(model)
+
+    with pytest.raises(
+        UndeterminedBlockError,
+        match=r"\['Switched'\] does not depend on \['x'\] at the solution, so it cannot determine it\.",
+    ):
+        calibrate_entries(
+            system,
+            data={"switch": -1.0, "level": 0.0, "other": 0.0},
+            initial_values={},
+            max_iter=100,
+        )
 
 
 def test_calibrate_rejects_names_that_are_not_model_objects_and_overlapping_inputs():

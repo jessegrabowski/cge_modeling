@@ -8,6 +8,8 @@ from itertools import product
 from typing import Any, Literal, cast
 
 import numpy as np
+import pandas as pd
+import xarray as xr
 
 from better_optimize.configuration import MINIMIZE_CONFIGS
 
@@ -16,6 +18,7 @@ from cge_modeling.base.primitives import (
     Parameter,
     Variable,
     _pretty_print_dim_flags,
+    label_string,
 )
 
 _log = logging.getLogger(__name__)
@@ -38,11 +41,100 @@ def unpack_equation_name(
         dim_labels = dict(zip(dims, labels))
         element_name = _pretty_print_dim_flags(name, marked_dims, dim_labels)
         if unmarked_dims:
-            suffix = ", ".join(f"{dim}={dim_labels[dim]}" for dim in unmarked_dims)
+            suffix = ", ".join(f"{dim}={label_string(dim_labels[dim])}" for dim in unmarked_dims)
             element_name = f"{element_name} [{suffix}]"
         element_names.append(element_name)
 
     return element_names
+
+
+def dim_labels(dim: str, labels: Sequence[Any] | pd.Index) -> list[Any] | pd.MultiIndex:
+    """
+    Return the labels of ``dim`` as the model stores them: a list, or a MultiIndex whose level names start with
+    ``dim``, so that two dims never share a level name.
+    """
+    if not isinstance(labels, pd.MultiIndex):
+        return list(labels)
+    return labels.set_names(
+        [_level_name(dim, name, position) for position, name in enumerate(labels.names)]
+    )
+
+
+def _level_name(dim: str, name: Any, position: int) -> str:
+    if name is None:
+        return f"{dim}_level_{position}"
+    name = str(name)
+    return name if name.startswith(f"{dim}_") else f"{dim}_{name}"
+
+
+def positions_of_labels(dim: str, labels: pd.Index, selection: Any) -> int | np.ndarray:
+    """
+    Return the positions of ``selection`` along ``dim``, whose labels are ``labels``, where a leading part of a
+    MultiIndex label selects every label under it. A single label, or a group with one label in it, gives one position.
+    """
+    positions = locate_labels(dim, pd.Series(np.arange(len(labels)), index=labels), selection)
+    if np.ndim(positions) == 0:
+        return int(positions)
+    positions = positions.to_numpy()
+    if positions.size == 1 and not isinstance(selection, list):
+        return int(positions[0])
+    return positions
+
+
+def subject_with_verb(names: Sequence[Any], *, singular: str, plural: str) -> str:
+    """Return ``names`` followed by the verb that agrees with them: the one name quoted, or the list of several."""
+    if len(names) == 1:
+        return f"{names[0]!r} {singular}"
+    return f"{list(names)} {plural}"
+
+
+def locate_labels(dim: str, positions: pd.Series, selection: Any) -> Any:
+    """Return ``positions.loc[selection]``, raising a KeyError that names the labels of ``dim`` it cannot find."""
+    try:
+        return positions.loc[selection]
+    except KeyError:
+        raise KeyError(_missing_label_message(dim, positions.index, selection)) from None
+
+
+def _missing_label_message(dim: str, labels: pd.Index, selection: Any) -> str:
+    if isinstance(selection, list):
+        missing = [item for item in selection if not _is_label(labels, item)]
+        if len(missing) == 1:
+            return f"{missing[0]!r} is not a label of dimension {dim!r}."
+        return f"{missing} are not labels of dimension {dim!r}."
+    message = f"{selection!r} is not a label of dimension {dim!r}"
+    if not isinstance(labels, pd.MultiIndex):
+        return f"{message}: {list(labels)}."
+    if not isinstance(selection, tuple):
+        for position, level in enumerate(labels.names[1:], start=1):
+            matches = [label for label in labels if label[position] == selection]
+            if matches:
+                return (
+                    f"{message}. It names {matches} at level {level!r}. Select one with its full label, or all of "
+                    f"them with {level}={selection!r}."
+                )
+    return f"{message}. Its groups are {list(labels.get_level_values(0).unique())}."
+
+
+def _is_label(labels: pd.Index, item: Any) -> bool:
+    try:
+        pd.Series(np.arange(len(labels)), index=labels).loc[item]
+    except KeyError:
+        return False
+    return True
+
+
+def xarray_coords(coords: Mapping[str, Any]) -> xr.Coordinates:
+    """Return ``coords`` as xarray coordinates, with a MultiIndex coord and one coord per level for a MultiIndex."""
+    result = xr.Coordinates()
+    for dim, labels in coords.items():
+        dim_coords = (
+            xr.Coordinates.from_pandas_multiindex(labels, dim)
+            if isinstance(labels, pd.MultiIndex)
+            else xr.Coordinates({dim: list(labels)})
+        )
+        result = result.merge(dim_coords).coords
+    return result
 
 
 def ensure_input_is_sequence(x: Any) -> Sequence[Any]:
@@ -99,14 +191,14 @@ def _replace_dim_marker_with_dim_name(s: str) -> str:
 
 
 def infer_object_shape_from_coords(
-    obj: Variable | Parameter, coords: Mapping[str, Sequence[str | int]]
+    obj: ModelObject, coords: Mapping[str, Sequence[str | int]]
 ) -> tuple[int, ...]:
     """
     Infer the shape of a CGE Model object from a provided coordinate dictionary.
 
     Parameters
     ----------
-    obj: Union[Variable, Parameter]
+    obj: ModelObject
         A CGE Model object
     coords: dict[str, list[str]]
         A dictionary of coordinates, mapping dimension names to lists of labels associated with that dimension.
@@ -338,7 +430,7 @@ def create_final_param_dict(
 
 def make_indexed_name(obj: ModelObject) -> str:
     """Return the name of ``obj`` with its dim labels appended, joined by underscores."""
-    return "_".join([obj.name, *map(str, cast(dict[str, str], obj.dim_vals).values())])
+    return "_".join([obj.name, *map(label_string, cast(dict[str, str], obj.dim_vals).values())])
 
 
 def _validate_dims(obj: ModelObject, dims: list[str], on_unused_dim="raise") -> list[str]:

@@ -1,10 +1,12 @@
 import numpy as np
+import pandas as pd
 import pytensor.xtensor.math as pxm
 import pytest
 
 from cge_modeling import CGEModel
 from cge_modeling import model as cm
 from cge_modeling.tools.latex import equation_to_latex
+from cge_modeling.tools.sam_estimation import SymbolicSAM
 from tests.utilities.models import (
     build_model_1,
     build_model_2,
@@ -322,3 +324,29 @@ def test_unsupported_operations_name_the_equation_and_the_operation():
         NotImplementedError, match=r"'Beta'.*conversion for the given `Op`: betainc"
     ):
         equation_to_latex(beta, model)
+
+
+def test_a_grouped_label_prints_with_its_levels_joined():
+    accounts = pd.MultiIndex.from_tuples([("Factor", "Labor"), ("Activity", "Agr")])
+    with CGEModel(coords={"account": accounts}) as model:
+        Y = cm.Variable("Y", dims="account")
+        Z = cm.Variable("Z")
+        equation = cm.Equation("Labor income", Z, Y.isel(account=0))
+
+    assert equation_to_latex(equation, model) == r"Z = Y_{\text{Factor/Labor}}"
+
+
+def test_an_equation_reading_a_sam_cell_prints_the_cell_labels():
+    accounts = pd.MultiIndex.from_tuples([("Factor", "Labor"), ("Activity", "Agr")])
+    prior = pd.DataFrame([[0.0, 5.0], [2.0, 0.0]], index=accounts, columns=accounts)
+    with CGEModel() as model:
+        sam = SymbolicSAM("sam", data=prior)
+        Z = cm.Variable("Z")
+        equation = cm.Equation(
+            "Wage bill", Z, sam.sel(row=("Factor", "Labor"), col=("Activity", "Agr"))
+        )
+
+    assert (
+        equation_to_latex(equation, model)
+        == r"Z = \mathrm{sam}_{\text{Factor/Labor}, \text{Activity/Agr}}"
+    )

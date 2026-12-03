@@ -6,21 +6,15 @@ import pytest
 from cge_modeling.compile.pytensor_tools import compile_with_packed_inputs, pushforward
 
 
-def test_prod_to_no_zero_prod_rewrite():
-    import pytensor
-    import pytensor.tensor as pt
+@pytest.mark.parametrize("axis", [None, 0, 1])
+def test_prod_to_no_zero_prod_keeps_the_reduction_axis(axis):
+    x = pt.dmatrix("x")
+    f = pytensor.function([x], pt.prod(x, axis=axis))
+    prods = [node.op for node in f.maker.fgraph.toposort() if isinstance(node.op, pt.math.Prod)]
+    value = np.arange(1.0, 7.0).reshape(2, 3)
 
-    x = pt.dvector("x")
-    z = pt.prod(x)
-
-    assert not z.owner.op.no_zeros_in_input
-    f = pytensor.function([x], z)
-    assert any([isinstance(node.op, pt.math.Prod) for node in f.maker.fgraph.toposort()])
-
-    for node in f.maker.fgraph.toposort():
-        if isinstance(node.op, pt.math.Prod):
-            assert node.op.no_zeros_in_input
-            break
+    assert prods and all(op.no_zeros_in_input for op in prods)
+    np.testing.assert_allclose(f(value), np.prod(value, axis=axis))
 
 
 def test_compile_with_packed_inputs_unpacks_groups_in_row_major_order():

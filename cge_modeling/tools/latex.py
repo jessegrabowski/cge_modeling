@@ -21,7 +21,7 @@ from pytensor.xtensor.type import XTensorConstant
 from pytensor.xtensor.vectorization import XElemwise
 
 from cge_modeling.base.context import XTensorEquation
-from cge_modeling.base.primitives import upright_multiletter_name
+from cge_modeling.base.primitives import label_string, upright_multiletter_name
 
 if TYPE_CHECKING:
     from cge_modeling.base.cge import CGEModel
@@ -184,9 +184,15 @@ def latex_funcify(op, node=None, inputs=None, model=None, **kwargs) -> LatexTerm
 @latex_funcify.register(XTensorFromTensor)
 def latex_funcify_XTensorFromTensor(op, node, model, **kwargs):
     [tensor] = node.inputs
-    model_object = model._variables.get(tensor.name) or model._parameters.get(tensor.name)
+    model_object = (
+        model._variables.get(tensor.name)
+        or model._parameters.get(tensor.name)
+        or model._data.get(tensor.name)
+    )
     if model_object is None:
-        raise NotImplementedError(f"{tensor.name!r} is not a variable or parameter of the model")
+        raise NotImplementedError(
+            f"{tensor.name!r} is not a variable, parameter or data of the model"
+        )
 
     placeholders = [_placeholder(node, key=position) for position in range(len(op.dims))]
     subscript = "_{" + ", ".join(placeholders) + "}" if placeholders else ""
@@ -259,7 +265,7 @@ def latex_funcify_Index(op, node, inputs, model, **kwargs):
             raise NotImplementedError(
                 f"No LaTeX conversion for indexing {dim!r} by anything but a single label"
             )
-        label = model.coords[dim][int(index.data)]
+        label = label_string(model.coords[dim][int(index.data)])
         text = text.replace(free_dims.pop(dim), rf"\text{{{label}}}")
 
     return replace(term, text=text, free_dims=free_dims)

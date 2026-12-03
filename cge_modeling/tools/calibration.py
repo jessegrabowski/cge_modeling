@@ -22,6 +22,10 @@ RESIDUAL_TOLERANCE = 1e-6
 DEFAULT_START = 0.8
 
 
+class UndeterminedBlockError(ValueError):
+    """A solved block whose equations do not depend on one of its unknowns, so they cannot determine it."""
+
+
 @dataclass(frozen=True)
 class CalibrationSystem:
     """
@@ -195,10 +199,22 @@ def solve_block(
         options={"xtol": 1e-14, "ftol": 1e-14, "maxiter": max_iter},
     )
     entries[columns] = result.x
-    residual, _ = block_residual_and_jacobian(result.x)
+    residual, jacobian = block_residual_and_jacobian(result.x)
+    equation_names = [system.equation_names[row] for row in rows]
+    unknown_names = [system.entry_names[column] for column in columns]
+
+    undetermined = np.flatnonzero(np.all(jacobian == 0.0, axis=0))
+    if undetermined.size:
+        single_equation = len(equation_names) == 1
+        verb, pronoun = ("does", "it") if single_equation else ("do", "they")
+        object_pronoun = "it" if undetermined.size == 1 else "them"
+        raise UndeterminedBlockError(
+            f"{equation_names} {verb} not depend on {[unknown_names[column] for column in undetermined]} at the "
+            f"solution, so {pronoun} cannot determine {object_pronoun}. If you are using a data-dependent mask, "
+            "calling cm.freeze_data can sometimes fix this. Otherwise, this is likely an issue with your model "
+            "definition."
+        )
     if not residual_is_converged(residual):
-        equation_names = [system.equation_names[row] for row in rows]
-        unknown_names = [system.entry_names[column] for column in columns]
         raise ValueError(
             f"Could not solve {equation_names} for {unknown_names}: the residual is {residual}. "
             "Starting values in initial_values may help."
@@ -262,6 +278,8 @@ def calibrate_entries(
                 columns=unknown_columns[block.unknowns],
                 max_iter=max_iter,
             )
+        except UndeterminedBlockError:
+            raise
         except ValueError as error:
             if not unmatched_equations.size:
                 raise

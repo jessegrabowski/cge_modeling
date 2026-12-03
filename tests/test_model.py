@@ -1,19 +1,25 @@
 import copy
 import logging
+import pickle
 
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 import xarray.testing as xr_testing
 
+from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.graph import rewrite_graph
 from pytensor.graph.traversal import explicit_graph_inputs
+from pytensor.tensor.variable import TensorConstant
 from pytensor.xtensor import as_xtensor
 
 from cge_modeling import CGEModel
 from cge_modeling import model as cm
 from cge_modeling.base.utilities import variable_dict_to_flat_array
+from cge_modeling.compile.cache import clear_compile_cache, compile_cache_info
 from cge_modeling.tools.output_tools import datatree_to_value_dict
+from cge_modeling.tools.sam_estimation import SymbolicSAM
 from tests.utilities.models import (
     build_model_1,
     build_model_2,
@@ -671,7 +677,10 @@ def test_object_registration_needs_an_active_model():
 @pytest.mark.parametrize(
     "register, message",
     [
-        (lambda: cm.Parameter("Y"), "already has a variable, parameter or deterministic named 'Y'"),
+        (
+            lambda: cm.Parameter("Y"),
+            "already has a variable, parameter, data or deterministic named 'Y'",
+        ),
         (lambda: cm.Variable("Z", dims="k"), r"dims \['k'\] that are not in the model coords"),
         (lambda: cm.Variable("i"), "'i' conflicts with an existing dimension name"),
     ],
@@ -739,7 +748,7 @@ def test_registered_objects_are_retrievable_by_name():
 
     assert model["P"] is P
     with pytest.raises(
-        KeyError, match="'Q' is not a variable, parameter or deterministic registered"
+        KeyError, match="'Q' is not a variable, parameter, data or deterministic registered"
     ):
         model["Q"]
 
@@ -849,11 +858,11 @@ def test_copy_carries_deterministics():
     [
         (
             lambda P: cm.Deterministic("P", P * 2),
-            "already has a variable, parameter or deterministic",
+            "already has a variable, parameter, data or deterministic",
         ),
         (
             lambda P: cm.Deterministic("constant", as_xtensor(1.0)),
-            "uses no variables or parameters",
+            "uses no variables, parameters or data",
         ),
         (
             lambda P: cm.Deterministic("renamed", P.rename(i="k")),
@@ -917,3 +926,166 @@ def test_compute_deterministics_needs_a_deterministic():
 
     with pytest.raises(ValueError, match="The model has no deterministics"):
         cm.compute_deterministics(state, model=model)
+
+
+def sam_scaled_model():
+    prior = pd.DataFrame([[0.0, 2.0], [3.0, 0.0]], index=["a", "b"], columns=["a", "b"])
+    with CGEModel(coords={"sector": ["a", "b"]}) as model:
+        Y = cm.Variable("Y", dims="sector")
+        A = cm.Parameter("A", dims="sector")
+        sam = SymbolicSAM("sam", data=prior)
+        SymbolicSAM("other", data=prior)
+        cm.Equation("Production", Y, A * sam.sum("col").rename(row="sector"))
+    return model
+
+
+def test_setting_a_data_value_changes_the_compiled_system_without_recompiling():
+    model = sam_scaled_model().compile(functions_to_compile=["root"])
+    f_system = model.f_system
+    x, theta = variable_dict_to_flat_array(
+        {"Y": np.array([2.0, 3.0]), "A": np.array([1.0, 1.0])}, model.variables, model.parameters
+    )
+
+    np.testing.assert_allclose(f_system(x, theta), [0.0, 0.0])
+    model.get("sam").set_value(np.array([[0.0, 4.0], [3.0, 0.0]]))
+    np.testing.assert_allclose(f_system(x, theta), [-2.0, 0.0])
+
+
+@pytest.mark.parametrize("shock", ["final_values", "final_delta", "final_delta_pct"])
+def test_a_simulation_cannot_shock_data(shock, tmp_path):
+    model = sam_scaled_model()
+    state = {"Y": np.array([2.0, 3.0]), "A": np.array([1.0, 1.0])}
+    (tmp_path / "saved.pkl").write_bytes(pickle.dumps({"saved": True}))
+
+    with pytest.raises(ValueError, match="'sam' is data, which a simulation cannot shock"):
+        model.simulate(
+            state,
+            **{shock: {"sam": np.ones((2, 2))}},
+            simulation_name="saved",
+            output_path=str(tmp_path),
+            progressbar=False,
+        )
+    assert model.f_system is None
+
+
+def test_copy_gives_data_their_own_value_and_shape():
+    model = sam_scaled_model()
+    clone = model.copy()
+    clone.get("sam").set_value(np.zeros((2, 2)))
+
+    np.testing.assert_allclose(model.get("sam").get_value(), [[0.0, 2.0], [3.0, 0.0]])
+    assert tuple(clone.get_shape("sam")) == (2, 2)
+
+
+def test_copy_and_freeze_data_take_the_current_data_value():
+    model = sam_scaled_model()
+    # A copy before the change reads the old value, which a cached read would hand to the copies below.
+    model.copy()
+    model.get("sam").set_value(np.ones((2, 2)))
+
+    np.testing.assert_allclose(model.copy().get("sam").get_value(), np.ones((2, 2)))
+    np.testing.assert_allclose(cm.freeze_data(model).get("sam").data, np.ones((2, 2)))
+
+
+def test_freeze_data_makes_the_named_data_constants():
+    model = sam_scaled_model()
+    frozen = cm.freeze_data(model, var_names="sam")
+    x, theta = variable_dict_to_flat_array(
+        {"Y": np.array([2.0, 1.0]), "A": np.array([1.0, 1.0])}, model.variables, model.parameters
+    )
+    f_frozen = frozen.compile(functions_to_compile=["root"]).f_system
+    f_model = model.compile(functions_to_compile=["root"]).f_system
+    np.testing.assert_allclose(f_frozen(x, theta), f_model(x, theta))
+
+    model.get("sam").set_value(np.zeros((2, 2)))
+
+    np.testing.assert_allclose(f_frozen(x, theta), [0.0, -2.0])
+    np.testing.assert_allclose(f_model(x, theta), [2.0, 1.0])
+    assert isinstance(frozen.get("sam"), TensorConstant)
+    assert isinstance(frozen.get("other"), SharedVariable)
+    assert all(
+        isinstance(cm.freeze_data(model).get(name), TensorConstant) for name in model.data_names
+    )
+    with pytest.raises(ValueError, match="'tau' is not data of the model"):
+        cm.freeze_data(model, var_names=["tau"])
+
+
+def multiindex_income_model():
+    accounts = pd.MultiIndex.from_tuples(
+        [("Factor", "Capital"), ("Factor", "Labor"), ("Activity", "Agr")],
+        names=["group", "account"],
+    )
+    coords = {"account": accounts}
+    with CGEModel(coords=coords) as model:
+        Y = cm.Variable("Y", dims="account")
+        A = cm.Parameter("A", dims="account")
+        cm.Equation("Income of <dim:account>", Y, 2.0 * A)
+    return model, coords
+
+
+def test_multiindex_coords_name_and_locate_labels_by_group():
+    model, coords = multiindex_income_model()
+
+    assert list(model.coords["account"].names) == ["account_group", "account_account"]
+    assert list(coords["account"].names) == ["group", "account"]
+    assert model.label_positions("account", "Factor") == [0, 1]
+    assert model.label_positions("account", ("Activity", "Agr")) == 2
+    assert model.unpacked_equation_names == [
+        "Income of Factor/Capital",
+        "Income of Factor/Labor",
+        "Income of Activity/Agr",
+    ]
+    assert model.copy().label_positions("account", "Factor") == [0, 1]
+
+
+def test_multiindex_coords_reach_simulation_results():
+    model, _ = multiindex_income_model()
+    state = model.calibrate({"A": np.array([1.0, 2.0, 3.0])})
+
+    result = model.simulate(state, final_delta_pct={"A": 1.1}, progressbar=False)
+
+    path = result["path"]["variables"]
+    assert {"account_group", "account_account"} <= set(path.coords)
+    np.testing.assert_allclose(
+        result["optimizer"]["variables"]["Y"].sel(account="Factor").isel(step=-1), [2.2, 4.4]
+    )
+
+
+def test_frozen_models_reuse_compiled_functions_and_models_with_data_compile_their_own():
+    clear_compile_cache()
+    sam_scaled_model().compile(functions_to_compile=["root"])
+    cold = compile_cache_info()
+    sam_scaled_model().compile(functions_to_compile=["root"])
+    with_data = compile_cache_info()
+    cm.freeze_data(sam_scaled_model()).compile(functions_to_compile=["root"])
+    frozen = compile_cache_info()
+    cm.freeze_data(sam_scaled_model()).compile(functions_to_compile=["root"])
+    frozen_again = compile_cache_info()
+
+    assert with_data.misses == 2 * cold.misses
+    assert frozen_again.misses == frozen.misses
+    assert frozen_again.hits - frozen.hits == frozen.misses - with_data.misses
+
+
+def test_multiindex_level_names_are_prefixed_and_reserved():
+    accounts = pd.MultiIndex.from_tuples([("Factor", "Labor"), ("Activity", "Agr")], names=[0, 1])
+
+    with CGEModel(coords={"account": accounts}) as model:
+        with pytest.raises(ValueError, match="conflicts with a level of an existing dimension"):
+            cm.Variable("account_0", dims="account")
+
+    assert list(model.coords["account"].names) == ["account_0", "account_1"]
+
+
+def test_a_group_selects_on_a_model_variable_inside_an_equation():
+    model, _ = multiindex_income_model()
+    with model:
+        factor_income = cm.Variable("factor_income")
+        activity_income = cm.Variable("activity_income")
+        cm.Equation("Factor income", factor_income, model["Y"].sel(account="Factor").sum("account"))
+        cm.Equation("Activity income", activity_income, model["Y"].sel(account="Activity"))
+
+    state = model.calibrate({"A": np.array([1.0, 2.0, 5.0])})
+
+    np.testing.assert_allclose(state["variables"]["factor_income"], 6.0)
+    np.testing.assert_allclose(state["variables"]["activity_income"], 10.0)

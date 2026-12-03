@@ -1,3 +1,5 @@
+import copy
+import pickle
 import warnings
 
 from pathlib import Path
@@ -6,9 +8,14 @@ import cvxpy as cp
 import numpy as np
 import pandas as pd
 import polars as pl
+import pytensor.xtensor.math as pxm
 import pytest
 import xarray as xr
 
+from cge_modeling import CGEModel
+from cge_modeling import model as cm
+from cge_modeling.base.sam_variable import SAMVariable
+from cge_modeling.tools.calibration import UndeterminedBlockError
 from cge_modeling.tools.sam_estimation import (
     KL,
     LeastSquares,
@@ -1485,3 +1492,406 @@ def test_objective_value_matches_formula(objective, formula):
     expected = formula(1.1 * prior_magnitudes, prior_magnitudes)
 
     assert sam.objective_value(candidate, objective=objective) == pytest.approx(expected, rel=1e-10)
+
+
+def five_account_sam() -> pd.DataFrame:
+    accounts = pd.MultiIndex.from_tuples(
+        [
+            ("Factor", "Capital"),
+            ("Factor", "Labor"),
+            ("Activity", "Agr"),
+            ("Activity", "Svc"),
+            ("Institution", "Households"),
+        ],
+        names=["group", "account"],
+    )
+    values = np.zeros((5, 5))
+    values[0, 2] = 30.0
+    values[1, 2], values[1, 3] = 20.0, 50.0
+    return pd.DataFrame(values, index=accounts, columns=accounts)
+
+
+def test_a_sam_in_a_model_selects_by_label_onto_model_dims():
+    prior = five_account_sam()
+    with CGEModel(coords={"sector": ["Svc", "Agr"]}) as model:
+        sam = SymbolicSAM("sam", data=prior)
+        capital = sam.sel(row=("Factor", "Capital"), col="Activity", dims={"col": "sector"})
+
+    assert isinstance(sam, SAMVariable)
+    assert capital.type.dims == ("sector",)
+    assert list(model.coords["row"].names) == ["row_group", "row_account"]
+    np.testing.assert_allclose(capital.eval(), [0.0, 30.0])
+    np.testing.assert_array_equal(capital.ne(0.0).eval(), [False, True])
+
+    model.get("sam").set_value(2.0 * prior.to_numpy())
+    np.testing.assert_allclose(capital.eval(), [0.0, 60.0])
+
+
+def test_a_sam_mask_calibrates_once_the_data_are_frozen():
+    with CGEModel(coords={"factor": ["Capital", "Labor"], "sector": ["Agr", "Svc"]}) as model:
+        sam = SymbolicSAM("sam", data=five_account_sam())
+        payments = sam.sel(row="Factor", col="Activity", dims={"row": "factor", "col": "sector"})
+        uses = payments.ne(0.0)
+        share = payments / payments.sum("factor")
+        F = cm.Variable("F", dims=("factor", "sector"))
+        VA = cm.Variable("VA", dims="sector")
+        w = cm.Variable("w", dims="factor")
+        A = cm.Parameter("A", dims="sector")
+        F_bar = cm.Parameter("F_bar", dims="factor")
+        VA_bar = cm.Parameter("VA_bar", dims="sector")
+        log_technology = pxm.where(uses, share * pxm.log(pxm.where(uses, F, 1.0)), 0.0).sum(
+            "factor"
+        )
+        cm.Equation(
+            "Demand for <dim:factor> in <dim:sector>", w * F, pxm.where(uses, share * VA, 0.0)
+        )
+        cm.Equation("Value added in <dim:sector>", VA, A * pxm.exp(log_technology))
+        cm.Equation("Market for <dim:factor>", F.sum("sector"), F_bar)
+        cm.Equation("Spending on <dim:sector>", VA, VA_bar)
+
+    benchmark = payments.eval()
+    data = {
+        "F": benchmark,
+        "w": np.ones(2),
+        "F_bar": benchmark.sum(axis=1),
+        "VA_bar": benchmark.sum(axis=0),
+    }
+    with pytest.raises(
+        UndeterminedBlockError, match=r"calling cm\.freeze_data can sometimes fix this"
+    ):
+        model.calibrate(data)
+    state = cm.freeze_data(model).calibrate(data)
+
+    assert state["converged"]
+    np.testing.assert_allclose(state["variables"]["VA"], [50.0, 50.0])
+    np.testing.assert_allclose(state["parameters"]["A"], [50.0 / (30.0**0.6 * 20.0**0.4), 1.0])
+
+
+def test_a_group_with_one_account_selects_like_a_single_label():
+    prior = five_account_sam()
+    prior.iloc[4, 0] = 7.0
+    with CGEModel():
+        sam = SymbolicSAM("sam", data=prior)
+        household_capital = sam.sel(row="Institution", col=("Factor", "Capital"))
+
+    assert household_capital.type.dims == ()
+    np.testing.assert_allclose(household_capital.eval(), 7.0)
+
+
+def test_a_sam_selects_by_full_labels_and_by_level_name_onto_model_dims():
+    factor_accounts = pd.MultiIndex.from_tuples([("Factor", "Labor"), ("Factor", "Capital")])
+    with CGEModel(
+        coords={
+            "factor": ["Labor", "Capital"],
+            "sector": ["Svc", "Agr"],
+            "institution": ["Households"],
+            "factor_account": factor_accounts,
+        }
+    ):
+        sam = SymbolicSAM("sam", data=five_account_sam())
+        by_tuples = sam.sel(
+            row=[("Factor", "Capital"), ("Factor", "Labor")],
+            col=("Activity", "Agr"),
+            dims={"row": "factor"},
+        )
+        by_levels = sam.sel(
+            row_group="Factor",
+            col_group="Activity",
+            dims={"row_group": "factor", "col_group": "sector"},
+        )
+        capital = sam.sel(row_account="Capital", col="Activity", dims={"col": "sector"})
+        onto_grouped_dim = sam.sel(
+            row="Factor", col=("Activity", "Agr"), dims={"row": "factor_account"}
+        )
+        one_institution = sam.sel(
+            row="Institution", col=("Factor", "Capital"), dims={"row": "institution"}
+        )
+
+    np.testing.assert_allclose(by_tuples.eval(), [20.0, 30.0])
+    np.testing.assert_allclose(onto_grouped_dim.eval(), [20.0, 30.0])
+    assert one_institution.type.dims == ("institution",)
+    assert by_levels.type.dims == ("factor", "sector")
+    np.testing.assert_allclose(by_levels.eval(), [[50.0, 20.0], [0.0, 30.0]])
+    np.testing.assert_allclose(capital.eval(), [0.0, 30.0])
+
+
+@pytest.mark.parametrize(
+    "select, message",
+    [
+        (
+            lambda sam: sam.sel(row="Capital"),
+            r"'Capital' is not a label of dimension 'row'\. It names \[\('Factor', 'Capital'\)\] at level "
+            r"'row_account'\. Select one with its full label, or all of them with row_account='Capital'",
+        ),
+        (
+            lambda sam: sam.sel(row=("Factor", "Land")),
+            r"is not a label of dimension 'row'\. Its groups are \['Factor', 'Activity', 'Institution'\]",
+        ),
+        (
+            lambda sam: sam.sel(row_account="Land"),
+            r"'Land' is not a value of level 'row_account' of dimension 'row'",
+        ),
+        (
+            lambda sam: sam.sel(row=[("Factor", "Capital"), ("Factor", "Land")]),
+            r"^\"\('Factor', 'Land'\) is not a label of dimension 'row'\.\"$",
+        ),
+    ],
+    ids=["inner_label", "missing_label", "missing_level_value", "missing_label_in_list"],
+)
+def test_a_sam_selection_of_unknown_labels_names_what_exists(select, message):
+    with CGEModel():
+        sam = SymbolicSAM("sam", data=five_account_sam())
+        with pytest.raises(KeyError, match=message):
+            select(sam)
+
+
+def test_a_sam_selects_through_an_explicit_model_outside_its_block():
+    with CGEModel(coords={"sector": ["Agr", "Svc"]}) as model:
+        sam = SymbolicSAM("sam", data=five_account_sam())
+
+    labor = sam.sel(model=model, row=("Factor", "Labor"), col="Activity", dims={"col": "sector"})
+
+    np.testing.assert_allclose(labor.eval(), [20.0, 50.0])
+
+
+def test_a_sam_cannot_select_through_a_model_with_other_coords():
+    with CGEModel():
+        sam = SymbolicSAM("sam", data=five_account_sam())
+
+    with CGEModel(coords={"row": ["a", "b"], "col": ["a", "b"]}):
+        with pytest.raises(ValueError, match="has 5 labels here and 2 in the model's coords"):
+            sam.sel(row="a")
+
+
+def test_an_estimation_sam_copies_and_pickles_inside_a_model_block():
+    estimation = SymbolicSAM(five_account_sam())
+
+    with CGEModel():
+        copied = copy.deepcopy(estimation)
+        unpickled = pickle.loads(pickle.dumps(estimation))
+
+    for restored in (copied, unpickled):
+        assert isinstance(restored, SymbolicSAM)
+        np.testing.assert_allclose(restored.prior_values, estimation.prior_values)
+
+
+def test_a_sam_takes_dims_from_non_string_axis_names():
+    data = pd.DataFrame(
+        np.eye(2), index=pd.Index(["a", "b"], name=0), columns=pd.Index(["a", "b"], name=1)
+    )
+
+    with CGEModel() as model:
+        sam = SymbolicSAM("sam", data=data)
+
+    assert sam.type.dims == ("0", "1")
+    assert list(model.coords) == ["0", "1"]
+
+
+def test_a_sam_in_a_copied_model_selects_through_the_copy():
+    with CGEModel(coords={"sector": ["Agr", "Svc"]}) as model:
+        SymbolicSAM("sam", data=five_account_sam())
+    clone = model.copy()
+
+    with clone:
+        labor = clone["sam"].sel(row=("Factor", "Labor"), col="Activity", dims={"col": "sector"})
+
+    np.testing.assert_allclose(labor.eval(), [20.0, 50.0])
+
+
+def test_a_sam_takes_dims_and_coords_from_a_dataarray():
+    prior = five_account_sam()
+    data = xr.DataArray(
+        prior.to_numpy(),
+        coords=xr.Coordinates.from_pandas_multiindex(
+            prior.index.set_names(["paying_group", "paying_account"]), "paying"
+        )
+        .merge(
+            xr.Coordinates.from_pandas_multiindex(
+                prior.columns.set_names(["receiving_group", "receiving_account"]), "receiving"
+            )
+        )
+        .coords,
+        dims=("paying", "receiving"),
+    )
+    with CGEModel(coords={"sector": ["Agr", "Svc"]}) as model:
+        sam = SymbolicSAM("sam", data=data)
+        capital = sam.sel(
+            paying=("Factor", "Capital"), receiving="Activity", dims={"receiving": "sector"}
+        )
+
+    assert sam.type.dims == ("paying", "receiving")
+    np.testing.assert_allclose(capital.eval(), [30.0, 0.0])
+
+
+@pytest.mark.parametrize(
+    "select, message",
+    [
+        (lambda sam: sam.sel(row=("Factor", "Capital"), col="Activity"), "keeps several labels"),
+        (
+            lambda sam: sam.sel(row=("Factor", "Capital"), col="Factor", dims={"col": "sector"}),
+            r"missing \['Agr', 'Svc'\], extra \['Capital', 'Labor'\]",
+        ),
+        (
+            lambda sam: sam.sel(
+                row=("Factor", "Capital"), col=("Activity", "Agr"), dims={"cols": "sector"}
+            ),
+            r"dims maps \['cols'\], which are not selected",
+        ),
+        (
+            lambda sam: sam.sel(
+                row="Activity", col="Activity", dims={"row": "sector", "col": "sector"}
+            ),
+            r"several selections onto \['sector'\]",
+        ),
+        (
+            lambda sam: sam.sel(
+                row=("Factor", "Capital"), col="Institution", dims={"col": "sector"}
+            ),
+            r"missing \['Agr', 'Svc'\], extra \['Households'\]",
+        ),
+    ],
+    ids=["no_model_dim", "mismatched_labels", "unselected_dim", "one_dim_twice", "one_label"],
+)
+def test_a_selection_that_keeps_several_labels_must_match_a_model_dim(select, message):
+    with CGEModel(coords={"sector": ["Agr", "Svc"]}):
+        sam = SymbolicSAM("sam", data=five_account_sam())
+        with pytest.raises(ValueError, match=message):
+            select(sam)
+
+
+@pytest.mark.parametrize(
+    "declare, error, message",
+    [
+        (
+            lambda: SymbolicSAM("sam", data=five_account_sam(), extract_coords=False),
+            ValueError,
+            "Pass dims",
+        ),
+        (
+            lambda: SymbolicSAM("sam", data=five_account_sam().to_numpy()),
+            TypeError,
+            "needs a pandas DataFrame",
+        ),
+        (
+            lambda: SymbolicSAM("sam", data=five_account_sam().iloc[::-1, ::-1]),
+            ValueError,
+            r"labels for \['row', 'col'\] differ",
+        ),
+        (
+            lambda: SymbolicSAM(
+                "sam",
+                data=pd.DataFrame(
+                    np.zeros((2, 2)),
+                    index=pd.Index(["a", "b"], name="acct"),
+                    columns=pd.Index(["a", "b"], name="acct"),
+                ),
+            ),
+            ValueError,
+            "both named 'acct'",
+        ),
+        (lambda: SymbolicSAM(five_account_sam()), TypeError, "its name must be a str"),
+        (lambda: SymbolicSAM(prior=five_account_sam()), TypeError, "takes no 'prior'"),
+    ],
+    ids=[
+        "no_dims",
+        "unlabeled_data",
+        "conflicting_coords",
+        "one_name_for_both_axes",
+        "estimation_call",
+        "estimation_keyword",
+    ],
+)
+def test_invalid_sam_declarations_in_a_model_raise(declare, error, message):
+    with pytest.raises(error, match=message):
+        with CGEModel(coords={"row": five_account_sam().index, "col": five_account_sam().columns}):
+            declare()
+
+
+@pytest.mark.parametrize(
+    "taken_name, sam_name, message",
+    [
+        ("col", "sam", "'col' is taken"),
+        ("row_group", "sam", "'row_group' is taken"),
+        ("sam", "sam", "already has a variable, parameter, data or deterministic named 'sam'"),
+    ],
+    ids=["dim", "level", "sam_name"],
+)
+def test_a_sam_whose_names_clash_leaves_the_model_coords_unchanged(taken_name, sam_name, message):
+    with CGEModel() as model:
+        cm.Variable(taken_name)
+        with pytest.raises(ValueError, match=message):
+            SymbolicSAM(sam_name, data=five_account_sam())
+
+    assert model.coords == {}
+
+
+def test_a_new_sam_value_reaches_the_next_calibration():
+    prior = pd.DataFrame([[1.0, 2.0], [3.0, 4.0]], index=["a", "b"], columns=["a", "b"])
+    with CGEModel() as model:
+        sam = SymbolicSAM("sam", data=prior)
+        Y = cm.Variable("Y", dims="row")
+        cm.Equation("Income", Y, sam.sum("col"))
+
+    first = model.calibrate({})
+    model.get("sam").set_value(2.0 * prior.to_numpy())
+    second = model.calibrate({})
+
+    np.testing.assert_allclose(first["variables"]["Y"], [3.0, 7.0])
+    np.testing.assert_allclose(second["variables"]["Y"], [6.0, 14.0])
+
+
+def test_a_sam_without_data_that_nothing_reads_does_not_block_the_model():
+    prior = pd.DataFrame([[1.0, 2.0], [3.0, 4.0]], index=["a", "b"], columns=["a", "b"])
+    with CGEModel() as model:
+        sam = SymbolicSAM("sam", data=prior)
+        SymbolicSAM("unread", dims=("row", "col"))
+        Y = cm.Variable("Y", dims="row")
+        cm.Equation("Income", Y, sam.sum("col"))
+        cm.Deterministic("total_income", Y.sum("row"))
+
+    state = model.calibrate({})
+
+    assert state["converged"]
+    np.testing.assert_allclose(state["variables"]["Y"], [3.0, 7.0])
+    np.testing.assert_allclose(cm.compute_deterministics(state, model=model)["total_income"], 10.0)
+
+
+def test_a_deterministic_of_data_alone_repeats_over_every_state():
+    prior = pd.DataFrame([[1.0, 2.0], [3.0, 4.0]], index=["a", "b"], columns=["a", "b"])
+    with CGEModel() as model:
+        sam = SymbolicSAM("sam", data=prior)
+        Y = cm.Variable("Y", dims="row")
+        cm.Equation("Income", Y, sam.sum("col"))
+        cm.Deterministic("benchmark_income", sam.sum("col"))
+    path = xr.DataTree.from_dict(
+        {
+            "variables": xr.Dataset({"Y": (("step", "row"), np.ones((3, 2)))}),
+            "parameters": xr.Dataset(),
+        }
+    )
+
+    benchmark_income = cm.compute_deterministics(path, model=model)["benchmark_income"]
+    frozen_income = cm.compute_deterministics(path, model=cm.freeze_data(model))["benchmark_income"]
+
+    assert benchmark_income.dims == ("step", "row")
+    np.testing.assert_allclose(benchmark_income, [[3.0, 7.0]] * 3)
+    np.testing.assert_allclose(frozen_income, benchmark_income)
+
+
+def test_a_model_with_a_sam_without_data_cannot_compile_or_evaluate():
+    with CGEModel(coords={"row": ["a", "b"], "col": ["a", "b"]}) as model:
+        sam = SymbolicSAM("sam", dims=("row", "col"))
+        Y = cm.Variable("Y", dims="row")
+        cm.Equation("Income", Y, sam.sum("col"))
+        cm.Deterministic("total_income", Y.sum("row") + sam.sum())
+    state = xr.DataTree.from_dict(
+        {"variables": xr.Dataset({"Y": ("row", [1.0, 2.0])}), "parameters": xr.Dataset()}
+    )
+
+    assert model.unbound_data_names == ["sam"]
+    with pytest.raises(ValueError, match="Data 'sam' has no values"):
+        model.compile(functions_to_compile=["root"])
+    with pytest.raises(ValueError, match="Data 'sam' has no values"):
+        model.calibrate({})
+    with pytest.raises(ValueError, match="Data 'sam' has no values"):
+        cm.compute_deterministics(state, model=model)

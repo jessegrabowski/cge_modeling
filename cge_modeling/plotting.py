@@ -14,7 +14,7 @@ from matplotlib.gridspec import GridSpec
 from matplotlib.ticker import PercentFormatter
 
 from cge_modeling import CGEModel
-from cge_modeling.base.primitives import Parameter, Variable
+from cge_modeling.base.primitives import Parameter, Variable, label_string
 
 
 def prepare_gridspec_figure(
@@ -373,7 +373,7 @@ def plot_areas(
 
     dims = list(variable_dims[0])
 
-    labels = [label for dim in dims for label in mod.coords[dim]]
+    labels = [label_string(label) for dim in dims for label in mod.coords[dim]]
     pretty_labels = [rename_dict.get(label, label) for label in labels]
     if len(pretty_labels) == 0:
         raise ValueError("The selected variable is a scalar; cannot create an area plot.")
