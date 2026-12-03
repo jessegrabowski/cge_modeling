@@ -1062,9 +1062,9 @@ def test_frozen_models_reuse_compiled_functions_and_models_with_data_compile_the
     cm.freeze_data(sam_scaled_model()).compile(functions_to_compile=["root"])
     frozen_again = compile_cache_info()
 
-    first_frozen_compiles = frozen.misses - with_data.misses
-    assert with_data.hits == cold.hits
-    assert frozen_again.hits - frozen.hits == first_frozen_compiles
+    assert with_data.misses == 2 * cold.misses
+    assert frozen_again.misses == frozen.misses
+    assert frozen_again.hits - frozen.hits == frozen.misses - with_data.misses
 
 
 def test_multiindex_level_names_are_prefixed_and_reserved():

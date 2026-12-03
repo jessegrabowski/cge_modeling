@@ -1821,6 +1821,21 @@ def test_a_sam_whose_names_clash_leaves_the_model_coords_unchanged(taken_name, s
     assert model.coords == {}
 
 
+def test_a_new_sam_value_reaches_the_next_calibration():
+    prior = pd.DataFrame([[1.0, 2.0], [3.0, 4.0]], index=["a", "b"], columns=["a", "b"])
+    with CGEModel() as model:
+        sam = SymbolicSAM("sam", data=prior)
+        Y = cm.Variable("Y", dims="row")
+        cm.Equation("Income", Y, sam.sum("col"))
+
+    first = model.calibrate({})
+    model.get("sam").set_value(2.0 * prior.to_numpy())
+    second = model.calibrate({})
+
+    np.testing.assert_allclose(first["variables"]["Y"], [3.0, 7.0])
+    np.testing.assert_allclose(second["variables"]["Y"], [6.0, 14.0])
+
+
 def test_a_sam_without_data_that_nothing_reads_does_not_block_the_model():
     prior = pd.DataFrame([[1.0, 2.0], [3.0, 4.0]], index=["a", "b"], columns=["a", "b"])
     with CGEModel() as model:
