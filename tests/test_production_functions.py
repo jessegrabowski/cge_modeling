@@ -319,11 +319,12 @@ def empty_capital_cell_mask():
     return [capital_payment_cell().ne(0.0), True]
 
 
-def two_factor_block(block, factor_shares, factor_mask=None):
+def two_factor_block(block, factor_shares, factor_mask=None, output_mask=None):
     with CGEModel() as model:
         Y, P_Y, K, L = (cm.Variable(name) for name in ("Y", "P_Y", "K", "L"))
         alpha, r, w = (cm.Parameter(name) for name in ("alpha", "r", "w"))
         factor_mask = None if factor_mask is None else factor_mask()
+        output_mask = None if output_mask is None else output_mask()
         factor_inputs = {
             "output": Y,
             "output_price": P_Y,
@@ -331,6 +332,7 @@ def two_factor_block(block, factor_shares, factor_mask=None):
             "factor_prices": [r, w],
             "factor_shares": factor_shares(alpha),
             "factor_mask": factor_mask,
+            "output_mask": output_mask,
         }
         if block == "CobbDouglas":
             CobbDouglas("Block", **factor_inputs, tfp=1.0)
@@ -347,6 +349,7 @@ def two_factor_block(block, factor_shares, factor_mask=None):
                 product_prices=[r, w],
                 product_shares=factor_shares(alpha),
                 product_mask=factor_mask,
+                output_mask=output_mask,
                 tfp=1.0,
                 omega=2.0,
             )
@@ -381,13 +384,128 @@ def test_an_absent_factor_gives_zero_quantity_with_finite_derivatives(block, fac
 )
 @pytest.mark.parametrize("block", ["CobbDouglas", "CES", "CET", "Leontief"])
 def test_a_block_whose_factors_are_all_present_builds_no_switch(block, factor_mask):
-    model = two_factor_block(block, lambda alpha: [alpha, 1 - alpha], factor_mask=factor_mask)
+    model = two_factor_block(
+        block, lambda alpha: [alpha, 1 - alpha], factor_mask=factor_mask, output_mask=lambda: True
+    )
     residuals = [lowered(equation.residual) for equation in model.equations]
 
     assert not any(
         isinstance(node.op, Elemwise) and isinstance(node.op.scalar_op, Switch)
         for node in io_toposort([], residuals)
     )
+
+
+@pytest.mark.parametrize("block", ["CobbDouglas", "CES", "CET", "Leontief"])
+def test_an_absent_output_drops_its_price_and_zeroes_its_factors(block):
+    model = two_factor_block(
+        block, lambda alpha: [alpha, 1 - alpha], output_mask=lambda: capital_payment_cell().ne(0.0)
+    ).compile(functions_to_compile=["root"])
+    point = {"Y": 1.0, "P_Y": 3.0, "K": 0.0, "L": 0.0, "alpha": 0.5, "r": 1.0, "w": 1.0}
+    x, theta = variable_dict_to_flat_array(point, model.variables, model.parameters)
+    jacobian = np.asarray(model.f_jac(x, theta))
+    price = [variable.name for variable in model.variables].index("P_Y")
+
+    np.testing.assert_allclose(model.f_system(x, theta), 0.0, atol=1e-12)
+    assert np.isfinite(jacobian).all()
+    assert not jacobian[:, price].any()
+
+
+def test_an_output_mask_over_some_sectors_drops_only_their_prices():
+    outputs = pd.DataFrame(
+        [[3.0, 0.0]],
+        index=pd.Index(["Output"], name="account"),
+        columns=pd.Index(["A", "B"], name="j"),
+    )
+    with CGEModel(coords={"i": ["a", "b"], "j": ["A", "B"]}) as model:
+        Z = cm.Variable("Z", "j")
+        P_Z = cm.Variable("P_Z", "j")
+        X = cm.Variable("X", ["i", "j"])
+        P = cm.Parameter("P", "i")
+        a = cm.Parameter("a", ["i", "j"])
+        Leontief(
+            "Bundle in <dim:j>",
+            output=Z,
+            output_price=P_Z,
+            factors=[X],
+            factor_prices=[P],
+            factor_shares=[a],
+            factor_dim="i",
+            output_mask=SymbolicSAM("sam", data=outputs).sel(account="Output").ne(0.0),
+        )
+        cm.Equation("Bundle target in <dim:j>", Z, 1.0)
+    model.compile(functions_to_compile=["root"])
+    point = {
+        "Z": np.ones(2),
+        "P_Z": np.array([1.5, 7.0]),
+        "X": np.array([[0.5, 0.0], [0.5, 0.0]]),
+        "P": np.array([1.0, 2.0]),
+        "a": np.full((2, 2), 0.5),
+    }
+    x, theta = variable_dict_to_flat_array(point, model.variables, model.parameters)
+    zeros = {name: np.zeros_like(value) for name, value in point.items()}
+
+    def column_of_P_Z(sector):
+        indicator, _ = variable_dict_to_flat_array(
+            {**zeros, "P_Z": np.eye(2)[sector]}, model.variables, model.parameters
+        )
+        return np.flatnonzero(indicator)[0]
+
+    jacobian = np.asarray(model.f_jac(x, theta))
+
+    np.testing.assert_allclose(model.f_system(x, theta), 0.0, atol=1e-12)
+    assert jacobian[:, column_of_P_Z(0)].any()
+    assert not jacobian[:, column_of_P_Z(1)].any()
+
+
+def test_an_absent_dixit_stiglitz_output_zeroes_every_variety():
+    with CGEModel(coords={"v": ["a", "b", "c"]}):
+        Y = cm.Variable("Y")
+        X = cm.Variable("X", dims="v")
+        P_Y = cm.Variable("P_Y")
+        P_X = cm.Parameter("P_X", dims="v")
+        epsilon = cm.Parameter("epsilon")
+        equations = DixitStiglitz(
+            "Composite good",
+            output=Y,
+            output_price=P_Y,
+            factor=X,
+            factor_price=P_X,
+            factor_dim="v",
+            epsilon=epsilon,
+            output_mask=False,
+        )
+    objects = {"Y": Y, "X": X, "P_Y": P_Y, "P_X": P_X, "epsilon": epsilon}
+    point = {
+        "Y": 4.0,
+        "X": np.zeros(3),
+        "P_Y": 3.0,
+        "P_X": np.array([1.0, 1.5, 0.7]),
+        "epsilon": 2.5,
+    }
+
+    for equation in equations:
+        np.testing.assert_allclose(
+            evaluate_residual(equation, objects, point), 0.0, atol=1e-12, err_msg=equation.name
+        )
+
+
+@pytest.mark.parametrize(
+    "output_mask, message",
+    [
+        (
+            lambda: cm.Parameter("active") > 0,
+            "mask of Y depends on variables or parameters",
+        ),
+        (
+            lambda: payments_sam().sel(factor="Capital").ne(0.0),
+            r"mask of Y has dims \['activity'\], which Y does not have",
+        ),
+    ],
+    ids=["parameter", "extra_dims"],
+)
+def test_an_invalid_output_mask_is_rejected(output_mask, message):
+    with pytest.raises(ValueError, match=message):
+        two_factor_block("CES", lambda alpha: [alpha], output_mask=output_mask)
 
 
 def capital_by_activity_block(block, mask_kind):

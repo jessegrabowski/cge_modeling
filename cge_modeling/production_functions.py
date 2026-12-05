@@ -127,6 +127,32 @@ def _as_mask(factor: XTensorVariable, mask: FactorMask) -> XTensorVariable | Non
     return mask
 
 
+def _output_present(
+    output: XTensorVariable, output_mask: FactorMask | None
+) -> XTensorVariable | None:
+    """Return a boolean xtensor, true where the output is present, or None where it always is."""
+    return None if output_mask is None else _as_mask(output, output_mask)
+
+
+def _within_output(
+    present: Sequence[XTensorVariable | None], output_present: XTensorVariable | None
+) -> list[XTensorVariable | None]:
+    """Mark every factor absent wherever the output is absent."""
+    if output_present is None:
+        return list(present)
+    return [
+        output_present if is_present is None else is_present & output_present
+        for is_present in present
+    ]
+
+
+def _spec_where_present(
+    name: str, lhs: XTensorVariable, rhs: XTensorVariable, is_present: XTensorVariable | None
+) -> EquationSpec:
+    """Write ``lhs = rhs``, which reads ``0 = 0`` where ``is_present`` is false."""
+    return (name, _where_present(is_present, lhs, 0.0), _where_present(is_present, rhs, 0.0))
+
+
 def _ces_quantity_specs(
     name: str,
     relation: str,
@@ -190,6 +216,7 @@ def CobbDouglas(
     factor_shares: Sequence[XTensorVariable | float],
     tfp: XTensorVariable | float,
     factor_mask: Sequence[FactorMask] | None = None,
+    output_mask: FactorMask | None = None,
     model: "CGEModel | None" = None,
 ) -> tuple[XTensorEquation, ...]:
     r"""
@@ -220,6 +247,13 @@ def CobbDouglas(
         from data, such as ``sam.sel(...).ne(0)``. An absent factor has zero demand and drops out of the technology.
         Calibration cannot determine its share, so give it in the calibration data, with NaN for the shares to solve
         for. Default is None, which marks every factor present.
+    output_mask : bool or XTensorVariable, optional
+        Whether the output is present, as a bool or a boolean mask over the output's dims built from data, such as
+        ``sam.sel(...).ne(0)``. Where the output is absent, the production equation reads ``0 = 0`` and every factor is
+        absent, so no equation of the block determines the output price. When the mask comes from shared data, a
+        simulation holds that price at its value in the initial state. Masks on the factors do not remove the production
+        equation, so where every factor is absent, mark the output absent too. Default is None, which marks the output
+        present everywhere.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -262,7 +296,8 @@ def CobbDouglas(
     model = modelcontext(model)
     _check_factors_named(factors)
     factor_shares = _complete_factor_shares(factors, factor_prices, factor_shares)
-    present = _factor_masks(factors, factor_mask, noun="factor")
+    output_present = _output_present(output, output_mask)
+    present = _within_output(_factor_masks(factors, factor_mask, noun="factor"), output_present)
 
     technology = tfp * reduce(
         mul,
@@ -283,7 +318,8 @@ def CobbDouglas(
             factors, factor_prices, factor_shares, present, strict=True
         )
     ]
-    return _register_equations(model, [(name, output, technology), *demands])
+    production = _spec_where_present(name, output, technology, output_present)
+    return _register_equations(model, [production, *demands])
 
 
 def CES(
@@ -297,6 +333,7 @@ def CES(
     tfp: XTensorVariable | float,
     epsilon: XTensorVariable | float,
     factor_mask: Sequence[FactorMask] | None = None,
+    output_mask: FactorMask | None = None,
     model: "CGEModel | None" = None,
 ) -> tuple[XTensorEquation, ...]:
     r"""
@@ -333,6 +370,13 @@ def CES(
         from data, such as ``sam.sel(...).ne(0)``. An absent factor has zero demand. Calibration cannot determine its
         share, so give it in the calibration data, with NaN for the shares to solve for. Default is None, which marks
         every factor present.
+    output_mask : bool or XTensorVariable, optional
+        Whether the output is present, as a bool or a boolean mask over the output's dims built from data, such as
+        ``sam.sel(...).ne(0)``. Where the output is absent, the zero-profit equation reads ``0 = 0`` and every factor is
+        absent, so no equation of the block determines the output price. When the mask comes from shared data, a
+        simulation holds that price at its value in the initial state. Masks on the factors do not remove the
+        zero-profit equation, so where every factor is absent, mark the output absent too. Default is None, which marks
+        the output present everywhere.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -379,6 +423,7 @@ def CES(
     _check_factors_named(factors)
     factor_shares = _complete_factor_shares(factors, factor_prices, factor_shares)
 
+    output_present = _output_present(output, output_mask)
     factor_cost = reduce(
         add, [price * factor for factor, price in zip(factors, factor_prices, strict=True)]
     )
@@ -390,11 +435,12 @@ def CES(
         quantities=factors,
         prices=factor_prices,
         shares=factor_shares,
-        present=_factor_masks(factors, factor_mask, noun="factor"),
+        present=_within_output(_factor_masks(factors, factor_mask, noun="factor"), output_present),
         tfp=tfp,
         epsilon=epsilon,
     )
-    return _register_equations(model, [(name, output_price * output, factor_cost), *demands])
+    zero_profit = _spec_where_present(name, output_price * output, factor_cost, output_present)
+    return _register_equations(model, [zero_profit, *demands])
 
 
 def CET(
@@ -408,6 +454,7 @@ def CET(
     tfp: XTensorVariable | float,
     omega: XTensorVariable | float,
     product_mask: Sequence[FactorMask] | None = None,
+    output_mask: FactorMask | None = None,
     model: "CGEModel | None" = None,
 ) -> tuple[XTensorEquation, ...]:
     r"""
@@ -447,6 +494,13 @@ def CET(
         built from data, such as ``sam.sel(...).ne(0)``. An absent product has zero supply. Calibration cannot determine
         its share, so give it in the calibration data, with NaN for the shares to solve for. Default is None, which
         marks every product present.
+    output_mask : bool or XTensorVariable, optional
+        Whether the output is present, as a bool or a boolean mask over the output's dims built from data, such as
+        ``sam.sel(...).ne(0)``. Where the output is absent, the zero-profit equation reads ``0 = 0`` and every product
+        is absent, so no equation of the block determines the output price. When the mask comes from shared data, a
+        simulation holds that price at its value in the initial state. Masks on the products do not remove the
+        zero-profit equation, so where every product is absent, mark the output absent too. Default is None, which marks
+        the output present everywhere.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -492,6 +546,7 @@ def CET(
     _check_factors_named(products)
     product_shares = _complete_factor_shares(products, product_prices, product_shares)
 
+    output_present = _output_present(output, output_mask)
     revenue = reduce(
         add, [price * product for product, price in zip(products, product_prices, strict=True)]
     )
@@ -503,11 +558,14 @@ def CET(
         quantities=products,
         prices=product_prices,
         shares=product_shares,
-        present=_factor_masks(products, product_mask, noun="product"),
+        present=_within_output(
+            _factor_masks(products, product_mask, noun="product"), output_present
+        ),
         tfp=tfp,
         epsilon=-omega,
     )
-    return _register_equations(model, [(name, output_price * output, revenue), *supplies])
+    zero_profit = _spec_where_present(name, output_price * output, revenue, output_present)
+    return _register_equations(model, [zero_profit, *supplies])
 
 
 def DixitStiglitz(
@@ -522,6 +580,7 @@ def DixitStiglitz(
     factor_share: XTensorVariable | float = 1.0,
     tfp: XTensorVariable | float = 1.0,
     factor_mask: FactorMask | None = None,
+    output_mask: FactorMask | None = None,
     model: "CGEModel | None" = None,
 ) -> tuple[XTensorEquation, ...]:
     r"""
@@ -560,6 +619,13 @@ def DixitStiglitz(
         as ``sam.sel(...).ne(0)``. An absent variety has zero demand. Calibration cannot determine its share, so give it
         in the calibration data, with NaN for the shares to solve for. Default is None, which marks every variety
         present.
+    output_mask : bool or XTensorVariable, optional
+        Whether the output is present, as a bool or a boolean mask over the output's dims built from data, such as
+        ``sam.sel(...).ne(0)``. Where the output is absent, the zero-profit equation reads ``0 = 0`` and every variety
+        is absent, so no equation of the block determines the output price. When the mask comes from shared data, a
+        simulation holds that price at its value in the initial state. Masks on the varieties do not remove the
+        zero-profit equation, so where every variety is absent, mark the output absent too. Default is None, which marks
+        the output present everywhere.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -599,6 +665,7 @@ def DixitStiglitz(
     model = modelcontext(model)
     _check_factors_named([factor])
     _check_without_factor_dim(factor_dim, output=output, output_price=output_price)
+    output_present = _output_present(output, output_mask)
 
     demands = _ces_quantity_specs(
         name=name,
@@ -608,13 +675,16 @@ def DixitStiglitz(
         quantities=[factor],
         prices=[factor_price],
         shares=[factor_share],
-        present=_factor_masks(
-            [factor], None if factor_mask is None else [factor_mask], noun="factor"
+        present=_within_output(
+            _factor_masks([factor], None if factor_mask is None else [factor_mask], noun="factor"),
+            output_present,
         ),
         tfp=tfp,
         epsilon=epsilon,
     )
-    zero_profit = (name, output_price * output, (factor_price * factor).sum(factor_dim))
+    zero_profit = _spec_where_present(
+        name, output_price * output, (factor_price * factor).sum(factor_dim), output_present
+    )
     return _register_equations(model, [zero_profit, *demands])
 
 
@@ -628,6 +698,7 @@ def Leontief(
     factor_shares: Sequence[XTensorVariable | float],
     factor_dim: str | Sequence[str | None] | None = None,
     factor_mask: Sequence[FactorMask] | None = None,
+    output_mask: FactorMask | None = None,
     model: "CGEModel | None" = None,
 ) -> tuple[XTensorEquation, ...]:
     r"""
@@ -663,6 +734,13 @@ def Leontief(
         from data, such as ``sam.sel(...).ne(0)``. An absent factor has zero demand. Calibration cannot determine its
         share, so give it in the calibration data, with NaN for the shares to solve for. Default is None, which marks
         every factor present.
+    output_mask : bool or XTensorVariable, optional
+        Whether the output is present, as a bool or a boolean mask over the output's dims built from data, such as
+        ``sam.sel(...).ne(0)``. Where the output is absent, the zero-profit equation reads ``0 = 0`` and every factor is
+        absent, so no equation of the block determines the output price. When the mask comes from shared data, a
+        simulation holds that price at its value in the initial state. Masks on the factors do not remove the
+        zero-profit equation, so where every factor is absent, mark the output absent too. Default is None, which marks
+        the output present everywhere.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -710,6 +788,7 @@ def Leontief(
         factor_dims = list(factor_dim)
         _check_one_per_factor(factors, noun="factor", factor_dim=factor_dims)
 
+    output_present = _output_present(output, output_mask)
     output_value = output_price * output
     factor_costs = []
     for factor, price, dim in zip(factors, factor_prices, factor_dims, strict=True):
@@ -738,8 +817,9 @@ def Leontief(
             factors,
             factor_prices,
             factor_shares,
-            _factor_masks(factors, factor_mask, noun="factor"),
+            _within_output(_factor_masks(factors, factor_mask, noun="factor"), output_present),
             strict=True,
         )
     ]
-    return _register_equations(model, [(name, output_value, reduce(add, factor_costs)), *demands])
+    zero_profit = _spec_where_present(name, output_value, reduce(add, factor_costs), output_present)
+    return _register_equations(model, [zero_profit, *demands])
