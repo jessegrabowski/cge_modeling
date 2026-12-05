@@ -1119,3 +1119,67 @@ def test_dixit_stiglitz_rejects_an_output_indexed_by_the_varieties():
                 tfp=1.0,
                 epsilon=2.0,
             )
+
+
+def absent_sector_model():
+    output_value = pd.DataFrame(
+        [[2.0, 0.0]],
+        index=pd.Index(["Output"], name="account"),
+        columns=pd.Index(["Agr", "Nuc"], name="sector"),
+    )
+    with CGEModel(coords={"sector": ["Agr", "Nuc"]}) as model:
+        Y = cm.Variable("Y", "sector")
+        P_Y = cm.Variable("P_Y", "sector")
+        K = cm.Variable("K", "sector")
+        L = cm.Variable("L", "sector")
+        Y_bar = cm.Parameter("Y_bar", "sector")
+        alpha = cm.Parameter("alpha", "sector")
+        r = cm.Parameter("r")
+        w = cm.Parameter("w")
+        CES(
+            "Output of <dim:sector>",
+            output=Y,
+            output_price=P_Y,
+            factors=[K, L],
+            factor_prices=[r, w],
+            factor_shares=[alpha],
+            tfp=1.0,
+            epsilon=0.5,
+            output_mask=SymbolicSAM("sam", data=output_value).sel(account="Output").ne(0.0),
+        )
+        cm.Equation("Demand for <dim:sector>", Y, Y_bar)
+    return model
+
+
+@pytest.mark.parametrize(
+    "solver",
+    [{"use_path_approximation": False}, {"use_optimizer": False, "n_path_steps": 20}],
+    ids=["root", "path"],
+)
+def test_a_shock_solves_when_a_sector_is_absent_from_the_data(solver):
+    model = absent_sector_model()
+    state = model.calibrate(
+        {
+            "Y": np.array([1.0, 0.0]),
+            "K": np.array([1.0, 0.0]),
+            "L": np.array([1.0, 0.0]),
+            "P_Y": np.array([np.nan, 1.0]),
+            "alpha": np.array([np.nan, 0.5]),
+            "r": 1.0,
+            "w": 1.0,
+        }
+    )
+
+    result = model.simulate(
+        state,
+        final_values={"Y_bar": np.array([2.0, 0.0])},
+        progressbar=False,
+        verbose=False,
+        **solver,
+    )
+    final = result["path" if solver.get("use_optimizer") is False else "optimizer"]["variables"]
+
+    np.testing.assert_allclose(state["parameters"]["alpha"], [0.5, 0.5])
+    np.testing.assert_allclose(final["Y"].isel(step=-1), [2.0, 0.0], atol=1e-8)
+    np.testing.assert_allclose(final["P_Y"].isel(step=-1), [2.0, 1.0], rtol=1e-6)
+    np.testing.assert_allclose(final["K"].isel(step=-1), [2.0, 0.0], atol=1e-8)
