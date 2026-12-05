@@ -489,6 +489,23 @@ def test_a_mask_that_varies_by_element_gives_finite_derivatives(build, point, ma
     assert np.isfinite(model.f_jac(x, theta)).all()
 
 
+def test_calibration_solves_the_shares_given_as_nan_and_keeps_a_masked_share():
+    model = cm.freeze_data(capital_by_activity_block("CES", "shared"))
+    prices = {"Y": [1.0, 1.0], "r": 1.0, "w": 1.0}
+    quantities = model.calibrate({**prices, "alpha": [0.0, 0.5]})
+
+    state = model.calibrate(
+        {
+            **prices,
+            "alpha": [0.0, np.nan],
+            **{name: quantities["variables"][name].values for name in ["K", "L", "P_Y"]},
+        }
+    )
+
+    assert quantities["converged"] and state["converged"]
+    np.testing.assert_allclose(state["parameters"]["alpha"], [0.0, 0.5])
+
+
 @pytest.mark.parametrize("block", ["CES", "CET"])
 def test_an_empty_sam_cell_calibrates_to_a_zero_share(block):
     model = two_factor_block(block, lambda alpha: [alpha], factor_mask=empty_capital_cell_mask)

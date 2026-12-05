@@ -218,7 +218,8 @@ def CobbDouglas(
     factor_mask : sequence of bool or XTensorVariable, optional
         Whether each factor is present, one entry per factor, as a bool or a boolean mask over the factor's dims built
         from data, such as ``sam.sel(...).ne(0)``. An absent factor has zero demand and drops out of the technology.
-        Default is None, which marks every factor present.
+        Calibration cannot determine its share, so give it in the calibration data, with NaN for the shares to solve
+        for. Default is None, which marks every factor present.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -329,7 +330,8 @@ def CES(
         Elasticity of substitution :math:`\epsilon`.
     factor_mask : sequence of bool or XTensorVariable, optional
         Whether each factor is present, one entry per factor, as a bool or a boolean mask over the factor's dims built
-        from data, such as ``sam.sel(...).ne(0)``. An absent factor has zero demand. Default is None, which marks
+        from data, such as ``sam.sel(...).ne(0)``. An absent factor has zero demand. Calibration cannot determine its
+        share, so give it in the calibration data, with NaN for the shares to solve for. Default is None, which marks
         every factor present.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
@@ -442,8 +444,9 @@ def CET(
         Elasticity of transformation :math:`\Omega`, which is positive.
     product_mask : sequence of bool or XTensorVariable, optional
         Whether each product is present, one entry per product, as a bool or a boolean mask over the product's dims
-        built from data, such as ``sam.sel(...).ne(0)``. An absent product has zero supply, and its share is not used.
-        Default is None, which marks every product present.
+        built from data, such as ``sam.sel(...).ne(0)``. An absent product has zero supply. Calibration cannot determine
+        its share, so give it in the calibration data, with NaN for the shares to solve for. Default is None, which
+        marks every product present.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
 
@@ -554,7 +557,8 @@ def DixitStiglitz(
         Total factor productivity :math:`A`. Default is 1.
     factor_mask : bool or XTensorVariable, optional
         Whether each variety is present, as a bool or a boolean mask over the dims of ``factor`` built from data, such
-        as ``sam.sel(...).ne(0)``. An absent variety has zero demand. Default is None, which marks every variety
+        as ``sam.sel(...).ne(0)``. An absent variety has zero demand. Calibration cannot determine its share, so give it
+        in the calibration data, with NaN for the shares to solve for. Default is None, which marks every variety
         present.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
@@ -656,7 +660,8 @@ def Leontief(
         Default is None, for factors that each enter as one input.
     factor_mask : sequence of bool or XTensorVariable, optional
         Whether each factor is present, one entry per factor, as a bool or a boolean mask over the factor's dims built
-        from data, such as ``sam.sel(...).ne(0)``. An absent factor has zero demand. Default is None, which marks
+        from data, such as ``sam.sel(...).ne(0)``. An absent factor has zero demand. Calibration cannot determine its
+        share, so give it in the calibration data, with NaN for the shares to solve for. Default is None, which marks
         every factor present.
     model : CGEModel, optional
         Model to register the equations on. Default is None, which uses the model of the enclosing ``with`` block.
