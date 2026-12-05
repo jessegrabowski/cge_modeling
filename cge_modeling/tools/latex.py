@@ -10,7 +10,7 @@ import numpy as np
 import pytensor.scalar.math as psm
 
 from pytensor.graph.basic import Apply, Constant, Variable
-from pytensor.graph.traversal import toposort, walk
+from pytensor.graph.traversal import explicit_graph_inputs, toposort, walk
 from pytensor.scalar import basic as ps
 from pytensor.tensor.type_other import MakeSlice, SliceType
 from pytensor.xtensor.basic import Rename, XTensorFromTensor
@@ -274,6 +274,19 @@ def latex_funcify_Index(op, node, inputs, model, **kwargs):
 @latex_funcify.register(XElemwise)
 def latex_funcify_XElemwise(op, node, inputs, model, **kwargs):
     return latex_funcify(op.scalar_op, node=node, inputs=_unify_dims(inputs), model=model, **kwargs)
+
+
+@latex_funcify.register(ps.Switch)
+def latex_funcify_Switch(op, node, inputs, **kwargs):
+    """Print a switch on data or constants as its true branch, the expression a mask keeps, and others as cases."""
+    condition, true_branch, false_branch = inputs
+    if not list(explicit_graph_inputs([node.inputs[0]])):
+        return true_branch
+    text = (
+        rf"\begin{{cases}} {true_branch.text} & \text{{if }} {condition.text} \\ "
+        rf"{false_branch.text} & \text{{otherwise}} \end{{cases}}"
+    )
+    return _elemwise_term(text, precedence=ATOM, inputs=inputs)
 
 
 @latex_funcify.register(ps.Add)

@@ -1303,7 +1303,7 @@ class CGEModel:
         Parameters
         ----------
         data : dict of str to float or ndarray, optional
-            Known values, keyed by variable or parameter name.
+            Known values, keyed by variable or parameter name. Calibration solves for the NaN entries of an array.
         max_iter : int, optional
             Iteration limit of the solver. Default is 100.
         initial_values : dict of str to float or ndarray, optional

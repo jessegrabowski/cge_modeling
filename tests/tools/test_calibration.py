@@ -99,6 +99,25 @@ def test_calibrate_rejects_a_block_whose_equations_do_not_depend_on_its_unknown(
         )
 
 
+def test_calibrate_solves_for_the_nan_entries_of_given_data():
+    with CGEModel(coords={"i": ["a", "b"]}) as model:
+        y = cm.Variable("y", dims="i")
+        x, scale = cm.Parameter("x", dims="i"), cm.Parameter("scale", dims="i")
+        cm.Equation("Scale", y, scale * x)
+    system = compile_calibration_system(model)
+
+    entries, _ = calibrate_entries(
+        system,
+        data={"y": [2.0, 6.0], "x": [1.0, 2.0], "scale": [2.0, np.nan]},
+        initial_values={},
+        max_iter=100,
+    )
+
+    np.testing.assert_allclose(
+        entries[[name.startswith("scale") for name in system.entry_names]], [2.0, 3.0]
+    )
+
+
 def test_calibrate_rejects_names_that_are_not_model_objects_and_overlapping_inputs():
     with CGEModel() as model:
         x = cm.Variable("x")

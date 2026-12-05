@@ -1,12 +1,20 @@
 import numpy as np
+import pandas as pd
+import pytensor
 import pytest
 
+from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.graph import rewrite_graph
-from pytensor.graph.traversal import explicit_graph_inputs
+from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs, io_toposort
+from pytensor.scalar import Switch
+from pytensor.tensor.elemwise import Elemwise
+from pytensor.xtensor import as_xtensor
 
 from cge_modeling import CGEModel
 from cge_modeling import model as cm
 from cge_modeling.base.utilities import variable_dict_to_flat_array
+from cge_modeling.compile.path import path_tangent
+from cge_modeling.compile.pytensor import xtensor_cge_primitives_to_pytensor
 from cge_modeling.production_functions import (
     CES,
     CET,
@@ -14,6 +22,7 @@ from cge_modeling.production_functions import (
     DixitStiglitz,
     Leontief,
 )
+from cge_modeling.tools.sam_estimation import SymbolicSAM
 
 
 def lowered(xtensor):
@@ -293,6 +302,333 @@ def test_cet_block_holds_at_the_unit_revenue_and_on_the_frontier():
     np.testing.assert_allclose(frontier, X_value)
 
 
+def payments_sam():
+    payments = pd.DataFrame(
+        [[0.0], [5.0]],
+        index=pd.Index(["Capital", "Labor"], name="factor"),
+        columns=pd.Index(["Block"], name="activity"),
+    )
+    return SymbolicSAM("sam", data=payments)
+
+
+def capital_payment_cell():
+    return payments_sam().sel(factor="Capital", activity="Block")
+
+
+def empty_capital_cell_mask():
+    return [capital_payment_cell().ne(0.0), True]
+
+
+def two_factor_block(block, factor_shares, factor_mask=None):
+    with CGEModel() as model:
+        Y, P_Y, K, L = (cm.Variable(name) for name in ("Y", "P_Y", "K", "L"))
+        alpha, r, w = (cm.Parameter(name) for name in ("alpha", "r", "w"))
+        factor_mask = None if factor_mask is None else factor_mask()
+        factor_inputs = {
+            "output": Y,
+            "output_price": P_Y,
+            "factors": [K, L],
+            "factor_prices": [r, w],
+            "factor_shares": factor_shares(alpha),
+            "factor_mask": factor_mask,
+        }
+        if block == "CobbDouglas":
+            CobbDouglas("Block", **factor_inputs, tfp=1.0)
+        elif block == "CES":
+            CES("Block", **factor_inputs, tfp=1.0, epsilon=0.5)
+        elif block == "Leontief":
+            Leontief("Block", **factor_inputs)
+        else:
+            CET(
+                "Block",
+                output=Y,
+                output_price=P_Y,
+                products=[K, L],
+                product_prices=[r, w],
+                product_shares=factor_shares(alpha),
+                product_mask=factor_mask,
+                tfp=1.0,
+                omega=2.0,
+            )
+        cm.Equation("Output target", Y, 1.0)
+    return model
+
+
+@pytest.mark.parametrize(
+    "factor_mask", [lambda: [False, True], empty_capital_cell_mask], ids=["constant", "sam"]
+)
+@pytest.mark.parametrize("block", ["CobbDouglas", "CES", "CET", "Leontief"])
+def test_an_absent_factor_gives_zero_quantity_with_finite_derivatives(block, factor_mask):
+    model = two_factor_block(block, lambda alpha: [alpha, 1 - alpha], factor_mask=factor_mask)
+    system, variables, parameters = xtensor_cge_primitives_to_pytensor(model)
+    *inputs, x_step = path_tangent(system, variables, parameters, vectorize_jacobian=False)
+    f_tangent = pytensor.function(inputs, x_step)
+    model.compile(functions_to_compile=["root"])
+
+    point = {"Y": 1.0, "P_Y": 1.0, "K": 0.0, "L": 1.0, "alpha": 0.0, "r": 1.0, "w": 1.0}
+    x, theta = variable_dict_to_flat_array(point, model.variables, model.parameters)
+    theta_step = np.where([parameter.name == "w" for parameter in model.parameters], 0.1, 0.0)
+
+    np.testing.assert_allclose(model.f_system(x, theta), 0.0, atol=1e-12)
+    assert np.isfinite(model.f_jac(x, theta)).all()
+    x_step = f_tangent(x, theta, theta_step)
+    assert np.isfinite(x_step).all()
+    assert x_step[[variable.name for variable in model.variables].index("K")] == 0.0
+
+
+@pytest.mark.parametrize(
+    "factor_mask", [None, lambda: [True, True]], ids=["no_mask", "all_present"]
+)
+@pytest.mark.parametrize("block", ["CobbDouglas", "CES", "CET", "Leontief"])
+def test_a_block_whose_factors_are_all_present_builds_no_switch(block, factor_mask):
+    model = two_factor_block(block, lambda alpha: [alpha, 1 - alpha], factor_mask=factor_mask)
+    residuals = [lowered(equation.residual) for equation in model.equations]
+
+    assert not any(
+        isinstance(node.op, Elemwise) and isinstance(node.op.scalar_op, Switch)
+        for node in io_toposort([], residuals)
+    )
+
+
+def capital_by_activity_block(block, mask_kind):
+    payments = pd.DataFrame(
+        [[0.0, 4.0], [5.0, 6.0]],
+        index=pd.Index(["Capital", "Labor"], name="factor"),
+        columns=pd.Index(["A1", "A2"], name="j"),
+    )
+    with CGEModel(coords={"j": ["A1", "A2"]}) as model:
+        Y, P_Y, K, L = (cm.Variable(name, dims="j") for name in ("Y", "P_Y", "K", "L"))
+        alpha, r, w = cm.Parameter("alpha", dims="j"), cm.Parameter("r"), cm.Parameter("w")
+        if mask_kind == "constant":
+            uses_capital = as_xtensor(np.array([False, True]), dims=("j",))
+        else:
+            uses_capital = SymbolicSAM("sam", data=payments).sel(factor="Capital").ne(0.0)
+        if block == "CES":
+            CES(
+                "Block",
+                output=Y,
+                output_price=P_Y,
+                factors=[K, L],
+                factor_prices=[r, w],
+                factor_shares=[alpha],
+                tfp=1.0,
+                epsilon=0.5,
+                factor_mask=[uses_capital, True],
+            )
+        else:
+            CET(
+                "Block",
+                output=Y,
+                output_price=P_Y,
+                products=[K, L],
+                product_prices=[r, w],
+                product_shares=[alpha],
+                tfp=1.0,
+                omega=2.0,
+                product_mask=[uses_capital, True],
+            )
+        cm.Equation("Output target", Y, 1.0)
+    return cm.freeze_data(model) if mask_kind == "frozen" else model
+
+
+def variety_block(mask_kind):
+    purchases = pd.DataFrame(
+        [[3.0], [0.0]],
+        index=pd.Index(["a", "b"], name="v"),
+        columns=pd.Index(["household"], name="buyer"),
+    )
+    with CGEModel(coords={"v": ["a", "b"]}) as model:
+        Y, P_Y = cm.Variable("Y"), cm.Variable("P_Y")
+        X = cm.Variable("X", dims="v")
+        P_X, alpha = cm.Parameter("P_X", dims="v"), cm.Parameter("alpha", dims="v")
+        if mask_kind == "constant":
+            has_variety = as_xtensor(np.array([True, False]), dims=("v",))
+        else:
+            has_variety = SymbolicSAM("sam", data=purchases).sel(buyer="household").ne(0.0)
+        DixitStiglitz(
+            "Composite good",
+            output=Y,
+            output_price=P_Y,
+            factor=X,
+            factor_price=P_X,
+            factor_dim="v",
+            epsilon=0.5,
+            factor_share=alpha,
+            factor_mask=has_variety,
+        )
+        cm.Equation("Output target", Y, 1.0)
+    return cm.freeze_data(model) if mask_kind == "frozen" else model
+
+
+@pytest.mark.parametrize("mask_kind", ["constant", "shared", "frozen"])
+@pytest.mark.parametrize(
+    "build, point",
+    [
+        (
+            lambda mask_kind: capital_by_activity_block("CES", mask_kind),
+            {"K": [0.0, 0.25], "L": [1.0, 0.25], "alpha": [0.0, 0.5], "r": 1.0, "w": 1.0},
+        ),
+        (
+            lambda mask_kind: capital_by_activity_block("CET", mask_kind),
+            {"K": [0.0, 0.25], "L": [1.0, 0.25], "alpha": [0.0, 0.5], "r": 1.0, "w": 1.0},
+        ),
+        (variety_block, {"X": [1.0, 0.0], "P_X": 1.0, "alpha": [1.0, 0.0]}),
+    ],
+    ids=["CES", "CET", "DixitStiglitz"],
+)
+def test_a_mask_that_varies_by_element_gives_finite_derivatives(build, point, mask_kind):
+    model = build(mask_kind).compile(functions_to_compile=["root"])
+    point = {"Y": 1.0, "P_Y": 1.0, **point}
+    values = {
+        obj.name: np.broadcast_to(point[obj.name], model.get_shape(obj.name))
+        for obj in model.variables + model.parameters
+    }
+    x, theta = variable_dict_to_flat_array(values, model.variables, model.parameters)
+
+    assert np.isfinite(model.f_system(x, theta)).all()
+    assert np.isfinite(model.f_jac(x, theta)).all()
+
+
+def test_calibration_solves_the_shares_given_as_nan_and_keeps_a_masked_share():
+    model = cm.freeze_data(capital_by_activity_block("CES", "shared"))
+    prices = {"Y": [1.0, 1.0], "r": 1.0, "w": 1.0}
+    quantities = model.calibrate({**prices, "alpha": [0.0, 0.5]})
+
+    state = model.calibrate(
+        {
+            **prices,
+            "alpha": [0.0, np.nan],
+            **{name: quantities["variables"][name].values for name in ["K", "L", "P_Y"]},
+        }
+    )
+
+    assert quantities["converged"] and state["converged"]
+    np.testing.assert_allclose(state["parameters"]["alpha"], [0.0, 0.5])
+
+
+@pytest.mark.parametrize("block", ["CES", "CET"])
+def test_an_empty_sam_cell_calibrates_to_a_zero_share(block):
+    model = two_factor_block(block, lambda alpha: [alpha], factor_mask=empty_capital_cell_mask)
+
+    state = cm.freeze_data(model).calibrate(
+        {"Y": 1.0, "P_Y": 1.0, "K": 0.0, "L": 1.0, "r": 1.0, "w": 1.0}
+    )
+
+    assert state["converged"]
+    np.testing.assert_allclose(state["parameters"]["alpha"], 0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "block, relation",
+    [
+        ("CobbDouglas", "demand for"),
+        ("CES", "demand for"),
+        ("CET", "supply of"),
+        ("Leontief", "demand for"),
+    ],
+)
+def test_the_mask_drops_a_factor_whose_share_is_nonzero(block, relation):
+    model = two_factor_block(
+        block, lambda alpha: [alpha, 1 - alpha], factor_mask=lambda: [False, True]
+    )
+    point = {"Y": 1.0, "P_Y": 1.0, "K": 0.5, "L": 1.0, "alpha": 0.3, "r": 2.0, "w": 1.0}
+    objects = {name: model[name] for name in point}
+
+    residual = evaluate_residual(model._xtensor_equations[f"Block: {relation} K"], objects, point)
+
+    np.testing.assert_allclose(residual, point["r"] * point["K"])
+
+
+def test_a_sam_mask_drops_the_varieties_it_marks_absent():
+    purchases = pd.DataFrame(
+        [[3.0], [0.0]],
+        index=pd.Index(["a", "b"], name="v"),
+        columns=pd.Index(["household"], name="buyer"),
+    )
+    with CGEModel(coords={"v": ["a", "b"]}) as model:
+        Y, P_Y = cm.Variable("Y"), cm.Variable("P_Y")
+        X = cm.Variable("X", dims="v")
+        P_X = cm.Parameter("P_X", dims="v")
+        sam = SymbolicSAM("sam", data=purchases)
+        has_variety = sam.sel(buyer="household").ne(0.0)
+        [_, demand] = DixitStiglitz(
+            "Composite good",
+            output=Y,
+            output_price=P_Y,
+            factor=X,
+            factor_price=P_X,
+            factor_dim="v",
+            epsilon=2.0,
+            factor_mask=has_variety,
+        )
+    objects = {"Y": Y, "P_Y": P_Y, "X": X, "P_X": P_X}
+    point = {"Y": 1.0, "P_Y": 1.0, "X": np.array([1.0, 0.5]), "P_X": np.array([1.0, 2.0])}
+
+    np.testing.assert_allclose(evaluate_residual(demand, objects, point), [0.0, 1.0])
+
+
+@pytest.mark.parametrize(
+    "block, factor_mask, error, message",
+    [
+        (
+            "CES",
+            lambda: [cm.Parameter("uses_capital") > 0, True],
+            ValueError,
+            "mask of K depends on variables or parameters",
+        ),
+        (
+            "CES",
+            lambda: [capital_payment_cell(), True],
+            ValueError,
+            "mask of K has dtype float64, not bool",
+        ),
+        (
+            "CES",
+            lambda: [payments_sam().sel(factor="Capital").ne(0.0), True],
+            ValueError,
+            r"mask of K has dims \['activity'\], which K does not have",
+        ),
+        (
+            "CES",
+            lambda: [0.0, True],
+            TypeError,
+            "mask of K is a float, not a bool or a boolean xtensor",
+        ),
+        (
+            "CES",
+            lambda: [True],
+            ValueError,
+            r"Expected one mask per factor, found 2 factors and 1 mask\.",
+        ),
+        (
+            "CET",
+            lambda: [True],
+            ValueError,
+            r"Expected one mask per product, found 2 products and 1 mask\.",
+        ),
+    ],
+    ids=["parameter", "not_bool", "extra_dims", "float_scalar", "one_short", "one_short_product"],
+)
+def test_an_invalid_mask_is_rejected(block, factor_mask, error, message):
+    with pytest.raises(error, match=message):
+        two_factor_block(block, lambda alpha: [alpha], factor_mask=factor_mask)
+
+
+def test_freeze_data_puts_the_mask_constant_into_the_equations():
+    model = two_factor_block("CES", lambda alpha: [alpha], factor_mask=empty_capital_cell_mask)
+
+    def shared_inputs(model):
+        residual = model._xtensor_equations["Block: demand for K"].residual
+        return [
+            variable
+            for variable in graph_inputs([residual])
+            if isinstance(variable, SharedVariable)
+        ]
+
+    assert [variable.name for variable in shared_inputs(model)] == ["sam"]
+    assert shared_inputs(cm.freeze_data(model)) == []
+
+
 def dixit_stiglitz_block():
     with CGEModel(coords={"v": ["a", "b", "c"]}) as model:
         Y = cm.Variable("Y")
@@ -526,7 +862,7 @@ def test_leontief_requires_one_factor_dim_per_factor():
 
 def test_leontief_requires_one_share_per_factor():
     with pytest.raises(
-        ValueError, match="Expected one share per factor, found 2 factors and 1 shares"
+        ValueError, match=r"Expected one share per factor, found 2 factors and 1 share\."
     ):
         with CGEModel():
             Y, X_1, X_2, P_Y = (cm.Variable(name) for name in ("Y", "X_1", "X_2", "P_Y"))

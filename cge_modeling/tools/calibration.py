@@ -160,7 +160,10 @@ def solve_order(incidence: np.ndarray) -> tuple[list[SolveBlock], np.ndarray, np
 def flatten_entries(
     system: CalibrationSystem, values: Mapping[str, float | np.ndarray], fill: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return the flat entry vector with ``values`` filled in, and a mask of the entries ``values`` gives."""
+    """Return the flat entry vector with ``values`` filled in, and a mask of the entries ``values`` gives.
+
+    A NaN in ``values`` gives no value, so its entry is filled like the entries ``values`` leaves out.
+    """
     unknown_names = set(values) - set(system.entry_shapes)
     if unknown_names:
         raise ValueError(f"{sorted(unknown_names)} are not variables or parameters of the model.")
@@ -169,8 +172,10 @@ def flatten_entries(
     for name, shape in system.entry_shapes.items():
         size = int(np.prod(shape))
         if name in values:
-            flat.append(np.broadcast_to(np.asarray(values[name], dtype=float), shape).ravel())
-            given.append(np.ones(size, dtype=bool))
+            value = np.broadcast_to(np.asarray(values[name], dtype=float), shape).ravel()
+            is_given = ~np.isnan(value)
+            flat.append(np.where(is_given, value, fill))
+            given.append(is_given)
         else:
             flat.append(np.full(size, fill))
             given.append(np.zeros(size, dtype=bool))
@@ -235,7 +240,7 @@ def calibrate_entries(
     system : CalibrationSystem
         The compiled system.
     data : dict of str to float or ndarray
-        Known values, keyed by variable or parameter name.
+        Known values, keyed by variable or parameter name. Calibration solves for the NaN entries of an array.
     initial_values : dict of str to float or ndarray
         Starting values for unknown entries, keyed by name. Unknown entries without one start at 0.8, inside the unit interval where shares and their complements ``1 - share`` are both valid.
     max_iter : int
