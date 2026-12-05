@@ -128,7 +128,8 @@ def _ces_quantity_specs(
     """Write one value-form CES quantity equation per share, with zero value where the quantity is not present."""
     specs = []
     for quantity, price, share, is_present in zip(quantities, prices, shares, present, strict=True):
-        value = price * output / tfp * (share * output_price * tfp / price) ** epsilon
+        relative_price = _where_present(is_present, share * output_price * tfp / price, 1.0)
+        value = price * output / tfp * relative_price**epsilon
         specs.append(
             _quantity_spec(
                 name=name,
@@ -145,7 +146,7 @@ def _cobb_douglas_term(
     factor: XTensorVariable, share: XTensorVariable | float, is_present: XTensorVariable | None
 ) -> XTensorVariable:
     """Return ``factor ** share``, which is one where the factor is not present."""
-    return _where_present(is_present, factor**share, 1.0)
+    return _where_present(is_present, factor, 1.0) ** share
 
 
 def _where_present(
