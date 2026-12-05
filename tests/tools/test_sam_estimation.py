@@ -15,6 +15,7 @@ import xarray as xr
 from cge_modeling import CGEModel
 from cge_modeling import model as cm
 from cge_modeling.base.sam_variable import SAMVariable
+from cge_modeling.compile.cache import compile_cache_info
 from cge_modeling.tools.calibration import UndeterminedBlockError
 from cge_modeling.tools.sam_estimation import (
     KL,
@@ -1527,9 +1528,10 @@ def test_a_sam_in_a_model_selects_by_label_onto_model_dims():
     np.testing.assert_allclose(capital.eval(), [0.0, 60.0])
 
 
-def test_a_sam_mask_calibrates_once_the_data_are_frozen():
+def test_a_sam_mask_calibrates_on_the_shared_model_and_follows_a_new_zero_pattern():
+    prior = five_account_sam()
     with CGEModel(coords={"factor": ["Capital", "Labor"], "sector": ["Agr", "Svc"]}) as model:
-        sam = SymbolicSAM("sam", data=five_account_sam())
+        sam = SymbolicSAM("sam", data=prior)
         payments = sam.sel(row="Factor", col="Activity", dims={"row": "factor", "col": "sector"})
         uses = payments.ne(0.0)
         share = payments / payments.sum("factor")
@@ -1549,13 +1551,46 @@ def test_a_sam_mask_calibrates_once_the_data_are_frozen():
         cm.Equation("Market for <dim:factor>", F.sum("sector"), F_bar)
         cm.Equation("Spending on <dim:sector>", VA, VA_bar)
 
+    def benchmark_data():
+        benchmark = payments.eval()
+        return {
+            "F": benchmark,
+            "w": np.ones(2),
+            "F_bar": benchmark.sum(axis=1),
+            "VA_bar": benchmark.sum(axis=0),
+        }
+
+    state = model.calibrate(benchmark_data())
+    capital_in_services = prior.to_numpy().copy()
+    capital_in_services[0, 3], capital_in_services[1, 3] = 10.0, 40.0
+    model.get("sam").set_value(capital_in_services)
+    misses = compile_cache_info().misses
+    new_state = model.calibrate(benchmark_data())
+
+    assert state["converged"] and new_state["converged"]
+    np.testing.assert_allclose(state["variables"]["VA"], [50.0, 50.0])
+    np.testing.assert_allclose(state["parameters"]["A"], [50.0 / (30.0**0.6 * 20.0**0.4), 1.0])
+    np.testing.assert_allclose(
+        new_state["parameters"]["A"],
+        [50.0 / (30.0**0.6 * 20.0**0.4), 50.0 / (10.0**0.2 * 40.0**0.8)],
+    )
+    assert compile_cache_info().misses == misses
+
+
+def test_a_sam_zero_outside_a_mask_calibrates_once_the_data_are_frozen():
+    with CGEModel(coords={"factor": ["Capital", "Labor"], "sector": ["Agr", "Svc"]}) as model:
+        sam = SymbolicSAM("sam", data=five_account_sam())
+        payments = sam.sel(row="Factor", col="Activity", dims={"row": "factor", "col": "sector"})
+        share = payments / payments.sum("factor")
+        F = cm.Variable("F", dims=("factor", "sector"))
+        VA = cm.Variable("VA", dims="sector")
+        w = cm.Variable("w", dims="factor")
+        VA_bar = cm.Parameter("VA_bar", dims="sector")
+        cm.Equation("Demand for <dim:factor> in <dim:sector>", w * F, share * VA)
+        cm.Equation("Spending on <dim:sector>", VA, VA_bar)
+
     benchmark = payments.eval()
-    data = {
-        "F": benchmark,
-        "w": np.ones(2),
-        "F_bar": benchmark.sum(axis=1),
-        "VA_bar": benchmark.sum(axis=0),
-    }
+    data = {"F": benchmark, "w": np.ones(2), "VA_bar": benchmark.sum(axis=0)}
     with pytest.raises(
         UndeterminedBlockError, match=r"calling cm\.freeze_data can sometimes fix this"
     ):
@@ -1564,7 +1599,6 @@ def test_a_sam_mask_calibrates_once_the_data_are_frozen():
 
     assert state["converged"]
     np.testing.assert_allclose(state["variables"]["VA"], [50.0, 50.0])
-    np.testing.assert_allclose(state["parameters"]["A"], [50.0 / (30.0**0.6 * 20.0**0.4), 1.0])
 
 
 def test_a_group_with_one_account_selects_like_a_single_label():

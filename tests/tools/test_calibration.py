@@ -51,7 +51,7 @@ def test_calibrate_solves_a_block_whose_equations_must_be_solved_jointly():
     )
     x_value, y_value = entries[:2]
 
-    blocks, _, _ = solve_order(system.pattern[:, :2])
+    blocks, _, _ = solve_order(system.evaluate_pattern()[:, :2])
     assert [block.unknowns.size for block in blocks] == [2]
     np.testing.assert_allclose(residual, 0.0, atol=1e-12)
     np.testing.assert_allclose([x_value + 2 * y_value, x_value * y_value], [7.0, 6.0])
