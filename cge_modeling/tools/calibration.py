@@ -32,12 +32,12 @@ class CalibrationSystem:
     The flat system of a model built in a ``with`` block, as a function of every variable and parameter entry.
 
     Entries are ordered as ``variable_dict_to_flat_array`` orders them: every variable, then every parameter, each
-    raveled in C order. ``evaluate_pattern()[i, j]`` is True when equation element ``i`` can depend on entry ``j``
-    given the model's data at the time of the call, so a mask built from data removes the entries it zeroes.
+    raveled in C order. ``pattern[i, j]`` is True when equation element ``i`` can depend on entry ``j`` given the
+    model's data when the system was compiled, so a mask built from data removes the entries it zeroes.
     """
 
     residual_and_jacobian_columns: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]
-    evaluate_pattern: Callable[[], np.ndarray]
+    pattern: np.ndarray
     equation_names: list[str]
     entry_names: list[str]
     entry_shapes: dict[str, tuple[int, ...]]
@@ -87,12 +87,9 @@ def compile_calibration_system(model: "CGEModel") -> CalibrationSystem:
         inputs=[("z", entries)], outputs=jacobian_sparsity_vjp(system, entries, fixed_inputs=data)
     )
 
-    def evaluate_pattern():
-        return np.asarray(pattern_function(np.ones(n_entries)), dtype=bool)
-
     return CalibrationSystem(
         residual_and_jacobian_columns=residual_and_jacobian_columns,
-        evaluate_pattern=evaluate_pattern,
+        pattern=np.asarray(pattern_function(np.ones(n_entries)), dtype=bool),
         equation_names=model.unpacked_equation_names,
         entry_names=[*model.unpacked_variable_names, *model.unpacked_parameter_names],
         entry_shapes={
@@ -272,7 +269,7 @@ def calibrate_entries(
     entries[unknown_columns] = starts[unknown_columns]
 
     blocks, unmatched_equations, unmatched_unknowns = solve_order(
-        system.evaluate_pattern()[:, unknown_columns]
+        system.pattern[:, unknown_columns]
     )
     if unmatched_unknowns.size:
         names = [system.entry_names[unknown_columns[unknown]] for unknown in unmatched_unknowns]
