@@ -302,14 +302,17 @@ def test_cet_block_holds_at_the_unit_revenue_and_on_the_frontier():
     np.testing.assert_allclose(frontier, X_value)
 
 
-def capital_payment_cell():
+def payments_sam():
     payments = pd.DataFrame(
         [[0.0], [5.0]],
         index=pd.Index(["Capital", "Labor"], name="factor"),
         columns=pd.Index(["Block"], name="activity"),
     )
-    sam = SymbolicSAM("sam", data=payments)
-    return sam.sel(factor="Capital", activity="Block")
+    return SymbolicSAM("sam", data=payments)
+
+
+def capital_payment_cell():
+    return payments_sam().sel(factor="Capital", activity="Block")
 
 
 def empty_capital_cell_mask():
@@ -548,20 +551,50 @@ def test_a_sam_mask_drops_the_varieties_it_marks_absent():
 
 
 @pytest.mark.parametrize(
-    "factor_mask, message",
+    "block, factor_mask, error, message",
     [
         (
+            "CES",
             lambda: [cm.Parameter("uses_capital") > 0, True],
+            ValueError,
             "mask of K depends on variables or parameters",
         ),
-        (lambda: [capital_payment_cell(), True], "mask of K has dtype float64, not bool"),
-        (lambda: [True], "Expected one mask per factor"),
+        (
+            "CES",
+            lambda: [capital_payment_cell(), True],
+            ValueError,
+            "mask of K has dtype float64, not bool",
+        ),
+        (
+            "CES",
+            lambda: [payments_sam().sel(factor="Capital").ne(0.0), True],
+            ValueError,
+            r"mask of K has dims \['activity'\], which K does not have",
+        ),
+        (
+            "CES",
+            lambda: [0.0, True],
+            TypeError,
+            "mask of K is a float, not a bool or a boolean xtensor",
+        ),
+        (
+            "CES",
+            lambda: [True],
+            ValueError,
+            r"Expected one mask per factor, found 2 factors and 1 mask\.",
+        ),
+        (
+            "CET",
+            lambda: [True],
+            ValueError,
+            r"Expected one mask per product, found 2 products and 1 mask\.",
+        ),
     ],
-    ids=["parameter", "not_bool", "one_short"],
+    ids=["parameter", "not_bool", "extra_dims", "float_scalar", "one_short", "one_short_product"],
 )
-def test_an_invalid_mask_is_rejected(factor_mask, message):
-    with pytest.raises(ValueError, match=message):
-        two_factor_block("CES", lambda alpha: [alpha], factor_mask=factor_mask)
+def test_an_invalid_mask_is_rejected(block, factor_mask, error, message):
+    with pytest.raises(error, match=message):
+        two_factor_block(block, lambda alpha: [alpha], factor_mask=factor_mask)
 
 
 def test_freeze_data_puts_the_mask_constant_into_the_equations():
@@ -812,7 +845,7 @@ def test_leontief_requires_one_factor_dim_per_factor():
 
 def test_leontief_requires_one_share_per_factor():
     with pytest.raises(
-        ValueError, match="Expected one share per factor, found 2 factors and 1 shares"
+        ValueError, match=r"Expected one share per factor, found 2 factors and 1 share\."
     ):
         with CGEModel():
             Y, X_1, X_2, P_Y = (cm.Variable(name) for name in ("Y", "X_1", "X_2", "P_Y"))

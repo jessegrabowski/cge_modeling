@@ -20,12 +20,19 @@ EquationSpec = tuple[str, XTensorVariable, XTensorVariable]
 FactorMask = bool | XTensorVariable
 
 
-def _check_one_per_factor(factors: Sequence[XTensorVariable], **per_factor: Sequence) -> None:
+def _check_one_per_factor(
+    factors: Sequence[XTensorVariable], *, noun: str, **per_factor: Sequence
+) -> None:
     for label, values in per_factor.items():
         if len(values) != len(factors):
             raise ValueError(
-                f"Expected one {label} per factor, found {len(factors)} factors and {len(values)} {label}s."
+                f"Expected one {label} per {noun}, found {_count(len(factors), noun)} and "
+                f"{_count(len(values), label)}."
             )
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
 
 
 def _check_factors_named(factors: Sequence[XTensorVariable]) -> None:
@@ -46,7 +53,7 @@ def _complete_factor_shares(
 
     With one share fewer than factors, the last share is one minus the sum of the others.
     """
-    _check_one_per_factor(factors, price=factor_prices)
+    _check_one_per_factor(factors, noun="factor", price=factor_prices)
     n_factors = len(factors)
     if len(factor_shares) == n_factors:
         return list(factor_shares)
@@ -89,12 +96,12 @@ def _quantity_spec(
 
 
 def _factor_masks(
-    factors: Sequence[XTensorVariable], factor_mask: Sequence[FactorMask] | None
+    factors: Sequence[XTensorVariable], factor_mask: Sequence[FactorMask] | None, *, noun: str
 ) -> list[XTensorVariable | None]:
     """Return one boolean xtensor per factor, true where the factor is present, or None where it always is."""
     if factor_mask is None:
         return [None] * len(factors)
-    _check_one_per_factor(factors, mask=factor_mask)
+    _check_one_per_factor(factors, noun=noun, mask=factor_mask)
     return [_as_mask(factor, mask) for factor, mask in zip(factors, factor_mask, strict=True)]
 
 
@@ -102,7 +109,9 @@ def _as_mask(factor: XTensorVariable, mask: FactorMask) -> XTensorVariable | Non
     if isinstance(mask, bool | np.bool_):
         return None if mask else cast(XTensorVariable, as_xtensor(np.asarray(False)))
     if not isinstance(mask, XTensorVariable):
-        return as_xtensor(np.asarray(mask, dtype=bool))
+        raise TypeError(
+            f"The mask of {factor.name} is a {type(mask).__name__}, not a bool or a boolean xtensor."
+        )
     if list(explicit_graph_inputs([mask])):
         raise ValueError(
             f"The mask of {factor.name} depends on variables or parameters. Build masks from data, such as a "
@@ -110,6 +119,11 @@ def _as_mask(factor: XTensorVariable, mask: FactorMask) -> XTensorVariable | Non
         )
     if mask.type.dtype != "bool":
         raise ValueError(f"The mask of {factor.name} has dtype {mask.type.dtype}, not bool.")
+    extra_dims = [dim for dim in mask.type.dims if dim not in factor.type.dims]
+    if extra_dims:
+        raise ValueError(
+            f"The mask of {factor.name} has dims {extra_dims}, which {factor.name} does not have."
+        )
     return mask
 
 
@@ -247,7 +261,7 @@ def CobbDouglas(
     model = modelcontext(model)
     _check_factors_named(factors)
     factor_shares = _complete_factor_shares(factors, factor_prices, factor_shares)
-    present = _factor_masks(factors, factor_mask)
+    present = _factor_masks(factors, factor_mask, noun="factor")
 
     technology = tfp * reduce(
         mul,
@@ -374,7 +388,7 @@ def CES(
         quantities=factors,
         prices=factor_prices,
         shares=factor_shares,
-        present=_factor_masks(factors, factor_mask),
+        present=_factor_masks(factors, factor_mask, noun="factor"),
         tfp=tfp,
         epsilon=epsilon,
     )
@@ -486,7 +500,7 @@ def CET(
         quantities=products,
         prices=product_prices,
         shares=product_shares,
-        present=_factor_masks(products, product_mask),
+        present=_factor_masks(products, product_mask, noun="product"),
         tfp=tfp,
         epsilon=-omega,
     )
@@ -590,7 +604,9 @@ def DixitStiglitz(
         quantities=[factor],
         prices=[factor_price],
         shares=[factor_share],
-        present=_factor_masks([factor], None if factor_mask is None else [factor_mask]),
+        present=_factor_masks(
+            [factor], None if factor_mask is None else [factor_mask], noun="factor"
+        ),
         tfp=tfp,
         epsilon=epsilon,
     )
@@ -682,12 +698,12 @@ def Leontief(
     """
     model = modelcontext(model)
     _check_factors_named(factors)
-    _check_one_per_factor(factors, price=factor_prices, share=factor_shares)
+    _check_one_per_factor(factors, noun="factor", price=factor_prices, share=factor_shares)
     if factor_dim is None or isinstance(factor_dim, str):
         factor_dims = [factor_dim] * len(factors)
     else:
         factor_dims = list(factor_dim)
-        _check_one_per_factor(factors, factor_dim=factor_dims)
+        _check_one_per_factor(factors, noun="factor", factor_dim=factor_dims)
 
     output_value = output_price * output
     factor_costs = []
@@ -714,7 +730,11 @@ def Leontief(
             value=_where_present(is_present, price * share * output, 0.0),
         )
         for factor, price, share, is_present in zip(
-            factors, factor_prices, factor_shares, _factor_masks(factors, factor_mask), strict=True
+            factors,
+            factor_prices,
+            factor_shares,
+            _factor_masks(factors, factor_mask, noun="factor"),
+            strict=True,
         )
     ]
     return _register_equations(model, [(name, output_value, reduce(add, factor_costs)), *demands])
