@@ -15,8 +15,13 @@ from pytensor.tensor.type import DenseTensorType, float_dtypes
 from cge_modeling.sparsity.rewriting import infer_nonzero, nonzero_basic_query
 
 
-def jacobian_sparsity_vjp(outputs, wrt, *, diagnostics=None, query=nonzero_basic_query):
-    """Infer a dense boolean Jacobian pattern from the existing symbolic VJP."""
+def jacobian_sparsity_vjp(
+    outputs, wrt, *, fixed_inputs=(), diagnostics=None, query=nonzero_basic_query
+):
+    """Infer a dense boolean Jacobian pattern from the existing symbolic VJP.
+
+    ``fixed_inputs`` are passed to :func:`infer_nonzero`, which reads their values when the pattern runs.
+    """
     outputs = [outputs] if isinstance(outputs, Variable) else list(outputs)
     wrt = [wrt] if isinstance(wrt, Variable) else list(wrt)
     if any(
@@ -35,7 +40,7 @@ def jacobian_sparsity_vjp(outputs, wrt, *, diagnostics=None, query=nonzero_basic
         unique[output] = unique[output] + cotangent if output in unique else cotangent
     vjp = pullback(list(unique), wrt, list(unique.values()), disconnected_inputs="ignore")
 
-    lifted = infer_nonzero(vjp, cotangents, wrt=wrt, query=query)
+    lifted = infer_nonzero(vjp, cotangents, wrt=wrt, fixed_inputs=fixed_inputs, query=query)
 
     basis = {}
     offset = pt.constant(0, dtype="int64")

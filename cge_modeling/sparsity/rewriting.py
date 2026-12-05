@@ -16,6 +16,7 @@ from pytensor.compile.builders import OpFromGraph
 from pytensor.compile.mode import optdb
 from pytensor.conditional import IfElse, ifelse
 from pytensor.graph.basic import Apply, Constant, Variable
+from pytensor.graph.features import Feature
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.op import Op
 from pytensor.graph.replace import clone_replace
@@ -115,12 +116,27 @@ def register_nonzero(tracks):
     return register
 
 
-def _shape_only(variables, *, allow_integer_inputs=False):
-    """Whether values are fixed by constants/shapes, optionally integer indices.
+class FixedInputs(Feature):
+    """Name graph inputs whose values stay fixed wherever the inferred pattern is evaluated.
+
+    Rules that test whether a value is fixed, such as the switch and comparison rules, accept these inputs as they
+    accept constants, so a pattern built with them reads their values when it runs.
+    """
+
+    def __init__(self, inputs):
+        self.inputs = frozenset(inputs)
+
+    def on_attach(self, fgraph):
+        fgraph.fixed_inputs = self.inputs
+
+
+def _shape_only(fgraph, variables, *, allow_integer_inputs=False):
+    """Whether values are fixed by constants/shapes/fixed inputs, optionally integer indices.
 
     A sort permutation depends on floating-point data and must stay conservative.
     Shape-derived slice bounds and held-fixed integer indices can be used directly.
     """
+    fixed_inputs = getattr(fgraph, "fixed_inputs", frozenset())
     pending = list(variables)
     seen = set()
     while pending:
@@ -128,7 +144,11 @@ def _shape_only(variables, *, allow_integer_inputs=False):
         if variable in seen:
             continue
         seen.add(variable)
-        if isinstance(variable, Constant) or isinstance(variable.owner_op, Shape | Shape_i):
+        if (
+            isinstance(variable, Constant)
+            or variable in fixed_inputs
+            or isinstance(variable.owner_op, Shape | Shape_i)
+        ):
             continue
         if variable.owner_op is None:
             dtype = getattr(variable.type, "dtype", "")
@@ -146,7 +166,7 @@ def local_nonzero_mul(fgraph, node):
 
 @register_nonzero([elemwise_of(ps.Add), elemwise_of(ps.Sub)])
 def local_nonzero_add_sub(fgraph, node):
-    if _shape_only(node.inputs):
+    if _shape_only(fgraph, node.inputs):
         return pt.neq(node.outputs[0], 0)
     return reduce(pt.or_, map(may_be_nonzero, node.inputs))
 
@@ -166,7 +186,7 @@ def local_nonzero_second(fgraph, node):
 @register_nonzero([elemwise_of(ps.Switch)])
 def local_nonzero_switch(fgraph, node):
     condition, yes, no = node.inputs
-    if _shape_only([condition]):
+    if _shape_only(fgraph, [condition]):
         return pt.where(condition, may_be_nonzero(yes), may_be_nonzero(no))
     return pt.second(may_be_nonzero(condition), may_be_nonzero(yes) | may_be_nonzero(no))
 
@@ -174,7 +194,7 @@ def local_nonzero_switch(fgraph, node):
 @register_nonzero([IfElse])
 def local_nonzero_ifelse(fgraph, node):
     condition, *branches = node.inputs
-    if _shape_only([condition]):
+    if _shape_only(fgraph, [condition]):
         yes, no = branches[: node.op.n_outs], branches[node.op.n_outs :]
         masks = ifelse(
             condition,
@@ -186,7 +206,7 @@ def local_nonzero_ifelse(fgraph, node):
 
 @register_nonzero([elemwise_of(ps.LogicalComparison)])
 def local_nonzero_shape_comparison(fgraph, node):
-    if _shape_only(node.inputs):
+    if _shape_only(fgraph, node.inputs):
         return node.outputs[0]
 
 
@@ -268,7 +288,7 @@ def local_nonzero_block_diagonal(fgraph, node):
 @register_nonzero([Subtensor, AdvancedSubtensor])
 def local_nonzero_subtensor(fgraph, node):
     value, *indices = node.inputs
-    if _shape_only(indices, allow_integer_inputs=True):
+    if _shape_only(fgraph, indices, allow_integer_inputs=True):
         return node.op(may_be_nonzero(value), *indices)
     return pt.broadcast_to(pt.any(may_be_nonzero(value)), node.outputs[0].shape)
 
@@ -276,7 +296,7 @@ def local_nonzero_subtensor(fgraph, node):
 @register_nonzero([IncSubtensor, AdvancedIncSubtensor])
 def local_nonzero_scatter(fgraph, node):
     base, update, *indices = node.inputs
-    if _shape_only(indices, allow_integer_inputs=True):
+    if _shape_only(fgraph, indices, allow_integer_inputs=True):
         return node.op(may_be_nonzero(base), may_be_nonzero(update), *indices)
     possible = pt.any(may_be_nonzero(base)) | pt.any(may_be_nonzero(update))
     return pt.broadcast_to(possible, node.outputs[0].shape)
@@ -427,7 +447,7 @@ nonzero_rewrites_db.register("lift", nonzero_lift_db, "basic", position=2)
 nonzero_rewrites_db.register("post-canonicalize", optdb.query("+canonicalize"), "basic", position=4)
 
 
-def infer_nonzero(vjp, cotangents, *, wrt=(), query=nonzero_basic_query):
+def infer_nonzero(vjp, cotangents, *, wrt=(), fixed_inputs=(), query=nonzero_basic_query):
     """Infer structural nonzeros from an ordinary VJP on a private graph clone.
 
     ``cotangents`` identifies the symbolic direction inputs: their nonzero tests
@@ -438,6 +458,13 @@ def infer_nonzero(vjp, cotangents, *, wrt=(), query=nonzero_basic_query):
     Lifting leaves root queries unresolved. A final resolution pass turns queries
     on cotangent roots into ordinary ``value != 0`` expressions, and all other
     unresolved queries into all-true masks.
+
+    ``fixed_inputs`` are runtime inputs whose values stay fixed wherever the result
+    is evaluated, such as model data. Rules that test whether a value is fixed accept
+    them as they accept constants, so the result reads their values when it runs, and
+    a switch on them keeps only the branch its condition selects. Unlike a constant,
+    a fixed input is never folded, so a product with a fixed zero keeps its entry.
+    The result is valid only for the values it was evaluated with.
 
     Requested ``wrt`` values are opaque during inference, including values whose
     producers normally force some elements to zero. They are directly
@@ -455,6 +482,7 @@ def infer_nonzero(vjp, cotangents, *, wrt=(), query=nonzero_basic_query):
     cotangent_roots = {protected[variable] for variable in cotangents}
     cloned = clone_replace(vjp, replace=protected)
     fgraph = FunctionGraph(outputs=[may_be_nonzero(gradient) for gradient in cloned], clone=False)
+    fgraph.attach_feature(FixedInputs(fixed_inputs))
 
     @node_rewriter([MayBeNonzero])
     def resolve_nonzero_queries(fgraph, node):

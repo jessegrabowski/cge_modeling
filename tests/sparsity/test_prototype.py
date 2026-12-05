@@ -51,6 +51,25 @@ def test_existing_zero_gradient_rule():
     np.testing.assert_array_equal(f(np.ones(3)), np.zeros((3, 3), dtype=bool))
 
 
+def test_a_switch_on_a_fixed_input_reads_its_value_when_the_pattern_runs():
+    x = pt.vector("x")
+    mask = pytensor.shared(np.array([True, False, True]), name="mask")
+    output = pt.where(mask, x**2, 0.0)
+    f = pytensor.function(
+        [x],
+        [jacobian_sparsity_vjp(output, x, fixed_inputs=[mask]), jacobian_sparsity_vjp(output, x)],
+        mode="FAST_COMPILE",
+    )
+
+    fixed, opaque = f(np.ones(3))
+    mask.set_value(np.array([False, True, True]))
+    fixed_after, _ = f(np.ones(3))
+
+    np.testing.assert_array_equal(fixed, np.diag([True, False, True]))
+    np.testing.assert_array_equal(opaque, np.eye(3, dtype=bool))
+    np.testing.assert_array_equal(fixed_after, np.diag([False, True, True]))
+
+
 def test_pr_patterns_are_value_independent():
     patterns = [jacobian_sparsity_vjp(outputs, wrt) for outputs, wrt in CASES.values()]
     f = pytensor.function([matrix, row], patterns, mode="FAST_COMPILE", on_unused_input="ignore")
