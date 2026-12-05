@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from functools import reduce
 from operator import add, mul
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -90,15 +90,17 @@ def _quantity_spec(
 
 def _factor_masks(
     factors: Sequence[XTensorVariable], factor_mask: Sequence[FactorMask] | None
-) -> list[XTensorVariable]:
-    """Return one boolean xtensor per factor, true where the factor is present."""
+) -> list[XTensorVariable | None]:
+    """Return one boolean xtensor per factor, true where the factor is present, or None where it always is."""
     if factor_mask is None:
-        factor_mask = [True] * len(factors)
+        return [None] * len(factors)
     _check_one_per_factor(factors, mask=factor_mask)
     return [_as_mask(factor, mask) for factor, mask in zip(factors, factor_mask, strict=True)]
 
 
-def _as_mask(factor: XTensorVariable, mask: FactorMask) -> XTensorVariable:
+def _as_mask(factor: XTensorVariable, mask: FactorMask) -> XTensorVariable | None:
+    if isinstance(mask, bool | np.bool_):
+        return None if mask else cast(XTensorVariable, as_xtensor(np.asarray(False)))
     if not isinstance(mask, XTensorVariable):
         return as_xtensor(np.asarray(mask, dtype=bool))
     if list(explicit_graph_inputs([mask])):
@@ -119,7 +121,7 @@ def _ces_quantity_specs(
     quantities: Sequence[XTensorVariable],
     prices: Sequence[XTensorVariable],
     shares: Sequence[XTensorVariable | float],
-    present: Sequence[XTensorVariable],
+    present: Sequence[XTensorVariable | None],
     tfp: XTensorVariable | float,
     epsilon: XTensorVariable | float,
 ) -> list[EquationSpec]:
@@ -140,16 +142,18 @@ def _ces_quantity_specs(
 
 
 def _cobb_douglas_term(
-    factor: XTensorVariable, share: XTensorVariable | float, is_present: XTensorVariable
+    factor: XTensorVariable, share: XTensorVariable | float, is_present: XTensorVariable | None
 ) -> XTensorVariable:
     """Return ``factor ** share``, which is one where the factor is not present."""
     return _where_present(is_present, factor**share, 1.0)
 
 
 def _where_present(
-    is_present: XTensorVariable, value: XTensorVariable | float, fallback: float
+    is_present: XTensorVariable | None, value: XTensorVariable, fallback: float
 ) -> XTensorVariable:
-    """Return ``value`` where ``is_present`` and ``fallback`` elsewhere."""
+    """Return ``value`` where ``is_present`` and ``fallback`` elsewhere, or ``value`` when there is no mask."""
+    if is_present is None:
+        return value
     return where(is_present, value, fallback)
 
 

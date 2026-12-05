@@ -5,7 +5,9 @@ import pytest
 
 from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.graph import rewrite_graph
-from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs
+from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs, io_toposort
+from pytensor.scalar import Switch
+from pytensor.tensor.elemwise import Elemwise
 
 from cge_modeling import CGEModel
 from cge_modeling import model as cm
@@ -368,6 +370,20 @@ def test_an_absent_factor_gives_zero_quantity_with_finite_derivatives(block, fac
     x_step = f_tangent(x, theta, theta_step)
     assert np.isfinite(x_step).all()
     assert x_step[[variable.name for variable in model.variables].index("K")] == 0.0
+
+
+@pytest.mark.parametrize(
+    "factor_mask", [None, lambda: [True, True]], ids=["no_mask", "all_present"]
+)
+@pytest.mark.parametrize("block", ["CobbDouglas", "CES", "CET", "Leontief"])
+def test_a_block_whose_factors_are_all_present_builds_no_switch(block, factor_mask):
+    model = two_factor_block(block, lambda alpha: [alpha, 1 - alpha], factor_mask=factor_mask)
+    residuals = [lowered(equation.residual) for equation in model.equations]
+
+    assert not any(
+        isinstance(node.op, Elemwise) and isinstance(node.op.scalar_op, Switch)
+        for node in io_toposort([], residuals)
+    )
 
 
 @pytest.mark.parametrize("block", ["CES", "CET"])
