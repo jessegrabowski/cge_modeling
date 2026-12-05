@@ -12,7 +12,6 @@ from pytensor.xtensor.type import XTensorVariable
 
 from cge_modeling.base.context import XTensorEquation, modelcontext
 from cge_modeling.model import Equation
-from cge_modeling.tools.latex import PRINTS_TRUE_BRANCH
 
 if TYPE_CHECKING:
     from cge_modeling.base.cge import CGEModel
@@ -150,10 +149,8 @@ def _cobb_douglas_term(
 def _where_present(
     is_present: XTensorVariable, value: XTensorVariable | float, fallback: float
 ) -> XTensorVariable:
-    """Return ``value`` where ``is_present`` and ``fallback`` elsewhere, printed in LaTeX as ``value``."""
-    guarded = where(is_present, value, fallback)
-    setattr(guarded.tag, PRINTS_TRUE_BRANCH, True)
-    return guarded
+    """Return ``value`` where ``is_present`` and ``fallback`` elsewhere."""
+    return where(is_present, value, fallback)
 
 
 def _check_without_factor_dim(factor_dim: str, **objects: XTensorVariable) -> None:

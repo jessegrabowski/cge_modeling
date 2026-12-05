@@ -313,9 +313,15 @@ def test_rename_onto_a_summed_dim_primes_the_bound_index():
 
 
 def test_a_factor_mask_prints_as_the_expression_it_masks():
+    payments = pd.DataFrame(
+        [[0.0], [5.0]],
+        index=pd.Index(["Capital", "Labor"], name="factor"),
+        columns=pd.Index(["Value added"], name="activity"),
+    )
     with CGEModel() as model:
         Y, P, K, L = (cm.Variable(name) for name in ("Y", "P", "K", "L"))
         r, w, alpha, A, sigma = (cm.Parameter(name) for name in ("r", "w", "alpha", "A", "sigma"))
+        sam = SymbolicSAM("sam", data=payments)
         CES(
             "Value added",
             output=Y,
@@ -325,6 +331,7 @@ def test_a_factor_mask_prints_as_the_expression_it_masks():
             factor_shares=[alpha],
             tfp=A,
             epsilon=sigma,
+            factor_mask=[sam.sel(factor="Capital", activity="Value added").ne(0.0), True],
         )
 
     assert equation_to_latex(model._xtensor_equations["Value added: demand for K"], model) == (
