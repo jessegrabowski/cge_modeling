@@ -231,7 +231,13 @@ def compile_pytensor_cge_functions(
 
     if "root" in functions_to_compile and use_sparse_matrices:
         f_sparse_system_and_jac = compile_sparse_system_and_jacobian(
-            system, variables, parameters, compressed=compressed, layout=layout, mode=mode
+            system,
+            variables,
+            parameters,
+            compressed=compressed,
+            layout=layout,
+            pins=None,
+            mode=mode,
         )
     elif "root" in functions_to_compile:
         jac, f_jac = compile_pytensor_jacobian_function(
@@ -267,6 +273,7 @@ def compile_pytensor_cge_functions(
                 compressed=compressed,
                 layout=layout,
                 linear_solver=linear_solver,
+                pins=None,
                 mode=mode,
             )
         else:

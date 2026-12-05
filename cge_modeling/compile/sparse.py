@@ -316,6 +316,7 @@ def compile_sparse_system_and_jacobian(
     parameters: list[pt.TensorVariable],
     compressed: pt.TensorVariable,
     layout: SparseJacobianLayout,
+    pins: tuple[pt.TensorVariable, pt.TensorVariable] | None,
     mode: str | Mode | None = None,
 ) -> Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, sp.csc_matrix]]:
     """
@@ -333,6 +334,10 @@ def compile_sparse_system_and_jacobian(
         Compressed Jacobian from :func:`compressed_jacobian`.
     layout : SparseJacobianLayout
         Layout of ``compressed`` from :func:`compressed_jacobian`.
+    pins : tuple of TensorVariable, or None
+        Boolean vector, one entry per equation, True where the equation is pinned, and integer vector of the
+        position in ``x`` of the unknown each pinned equation fixes. Each pinned row of the Jacobian is replaced by
+        the indicator of its unknown when the function runs. None leaves every row as ``compressed`` gives it.
     mode : str or Mode, optional
         PyTensor compile mode.
 
@@ -342,14 +347,16 @@ def compile_sparse_system_and_jacobian(
         The fused residual and sparse Jacobian function.
     """
     f_compressed = compile_with_packed_inputs(
-        inputs=[("x", variables), ("theta", parameters)], outputs=[system, compressed], mode=mode
+        inputs=[("x", variables), ("theta", parameters)],
+        outputs=[system, compressed, *(pins or [])],
+        mode=mode,
     )
 
     def system_and_sparse_jacobian(
         x: np.ndarray, theta: np.ndarray
     ) -> tuple[np.ndarray, sp.csc_matrix]:
-        residual, compressed_values = f_compressed(x, theta)
-        return np.asarray(residual), layout.assemble(np.asarray(compressed_values))
+        residual, compressed_values, *pin_values = f_compressed(x, theta)
+        return np.asarray(residual), _assemble(layout, compressed_values, pin_values)
 
     return system_and_sparse_jacobian
 
@@ -361,6 +368,7 @@ def compile_sparse_path_tangent(
     compressed: pt.TensorVariable,
     layout: SparseJacobianLayout,
     linear_solver: LinearSolver,
+    pins: tuple[pt.TensorVariable, pt.TensorVariable] | None,
     mode: str | Mode | None = None,
 ) -> Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]:
     r"""
@@ -383,6 +391,10 @@ def compile_sparse_path_tangent(
         Layout of ``compressed`` from :func:`compressed_jacobian`.
     linear_solver : callable
         Sparse direct solver called as ``linear_solver(A, b)``, such as one from :func:`sparse_linear_solver`.
+    pins : tuple of TensorVariable, or None
+        Boolean vector, one entry per equation, True where the equation is pinned, and integer vector of the
+        position in ``x`` of the unknown each pinned equation fixes. Each pinned row of the Jacobian is replaced by
+        the indicator of its unknown when the function runs. None leaves every row as ``compressed`` gives it.
     mode : str or Mode, optional
         PyTensor compile mode.
 
@@ -400,14 +412,35 @@ def compile_sparse_path_tangent(
 
     f_linearization = compile_with_packed_inputs(
         inputs=[("x", variables), ("theta", parameters), theta_step],
-        outputs=[system_pushforward, compressed],
+        outputs=[system_pushforward, compressed, *(pins or [])],
         mode=mode,
     )
 
     def sparse_path_tangent(x: np.ndarray, theta: np.ndarray, theta_step: np.ndarray) -> np.ndarray:
-        b_times_step, compressed_values = f_linearization(x, theta, theta_step)
+        b_times_step, compressed_values, *pin_values = f_linearization(x, theta, theta_step)
         return linear_solver(
-            layout.assemble(np.asarray(compressed_values)), -np.asarray(b_times_step)
+            _assemble(layout, compressed_values, pin_values), -np.asarray(b_times_step)
         )
 
     return sparse_path_tangent
+
+
+def _assemble(
+    layout: SparseJacobianLayout, compressed_values: np.ndarray, pin_values: list[np.ndarray]
+) -> sp.csc_matrix:
+    jacobian = layout.assemble(np.asarray(compressed_values))
+    if not pin_values:
+        return jacobian
+    pinned, unknowns = pin_values
+    return _pin_rows(jacobian, pinned=np.asarray(pinned), unknowns=np.asarray(unknowns))
+
+
+def _pin_rows(
+    jacobian: sp.csc_matrix, *, pinned: np.ndarray, unknowns: np.ndarray
+) -> sp.csc_matrix:
+    """Return ``jacobian`` with each row where ``pinned`` is True replaced by the indicator of its entry in ``unknowns``."""
+    rows = np.flatnonzero(pinned)
+    if not rows.size:
+        return jacobian
+    indicators = sp.csc_matrix((np.ones(rows.size), (rows, unknowns[rows])), shape=jacobian.shape)
+    return sp.csc_matrix(sp.diags((~pinned).astype(jacobian.dtype)) @ jacobian + indicators)
