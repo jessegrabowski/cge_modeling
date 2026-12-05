@@ -1,4 +1,4 @@
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from typing import TYPE_CHECKING, cast
@@ -10,7 +10,9 @@ import scipy.sparse as sp
 from pytensor.graph.replace import vectorize_graph
 from scipy.optimize import root
 from scipy.sparse.csgraph import connected_components, maximum_bipartite_matching
+from scipy.sparse.linalg import lsqr
 
+from cge_modeling.base.utilities import subject_with_verb
 from cge_modeling.compile.pytensor import xtensor_cge_primitives_to_pytensor
 from cge_modeling.compile.pytensor_tools import compile_with_packed_inputs, pushforward
 from cge_modeling.sparsity import jacobian_sparsity_vjp
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
     from cge_modeling.base.cge import CGEModel
 
 RESIDUAL_TOLERANCE = 1e-6
+IMPLIED_EQUATION_RTOL = float(np.sqrt(np.finfo(float).eps))
 DEFAULT_START = 0.8
 
 
@@ -156,6 +159,69 @@ def solve_order(incidence: np.ndarray) -> tuple[list[SolveBlock], np.ndarray, np
     unmatched_equations = np.flatnonzero(matched_unknown < 0)
     unmatched_unknowns = np.flatnonzero(equation_of_unknown < 0)
     return blocks, unmatched_equations, unmatched_unknowns
+
+
+def check_redundant_equations(
+    jacobian: np.ndarray | sp.sparray | sp.spmatrix,
+    residual: np.ndarray,
+    redundant_equations: np.ndarray,
+    equation_names: Sequence[str],
+    *,
+    atol: float,
+) -> None:
+    """
+    Raise unless the equations in ``redundant_equations`` hold and the other equations imply them at this point.
+
+    The other equations imply an equation when its Jacobian row is a combination of their rows, to a relative
+    tolerance of ``IMPLIED_EQUATION_RTOL``.
+
+    Parameters
+    ----------
+    jacobian : ndarray or sparse matrix
+        Jacobian of every equation with respect to every unknown, at the point to check.
+    residual : ndarray
+        Residual of every equation at that point.
+    redundant_equations : ndarray of int
+        Positions of the equations to check.
+    equation_names : sequence of str
+        Name of every equation, for the error message.
+    atol : float
+        Largest absolute residual that counts as holding.
+    """
+    redundant_equations = np.asarray(redundant_equations, dtype=int)
+    if not redundant_equations.size:
+        return
+
+    names = [equation_names[equation] for equation in redundant_equations]
+    if np.any(np.abs(residual[redundant_equations]) > atol):
+        raise ValueError(
+            f"{subject_with_verb(names, singular='does', plural='do')} not hold at this point. Start from a point "
+            "where every equation holds, such as the result of calibrate."
+        )
+
+    sparse_jacobian = sp.csr_array(jacobian)
+    kept = np.setdiff1d(np.arange(residual.size), redundant_equations)
+    kept_rows_as_columns = sparse_jacobian[kept, :].T
+    not_implied = [
+        name
+        for name, equation in zip(names, redundant_equations, strict=True)
+        if not _in_column_span(
+            kept_rows_as_columns, sparse_jacobian[[equation], :].toarray().ravel()
+        )
+    ]
+    if not_implied:
+        pronoun = "it" if len(not_implied) == 1 else "them"
+        raise ValueError(
+            f"{subject_with_verb(not_implied, singular='is', plural='are')} not implied by the other equations at "
+            f"this point. Replacing {pronoun} would drop a constraint on the solution."
+        )
+
+
+def _in_column_span(matrix: sp.sparray, vector: np.ndarray) -> bool:
+    if not np.any(vector):
+        return True
+    residual_norm = lsqr(matrix, vector, atol=1e-12, btol=1e-12)[3]
+    return bool(residual_norm <= IMPLIED_EQUATION_RTOL * np.linalg.norm(vector))
 
 
 def flatten_entries(
