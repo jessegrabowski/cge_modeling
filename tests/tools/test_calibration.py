@@ -1,12 +1,14 @@
 import numpy as np
 import pytensor.xtensor.math as pxm
 import pytest
+import scipy.sparse as sp
 
 from cge_modeling import CGEModel
 from cge_modeling import model as cm
 from cge_modeling.tools.calibration import (
     UndeterminedBlockError,
     calibrate_entries,
+    check_redundant_equations,
     compile_calibration_system,
     solve_order,
 )
@@ -51,7 +53,7 @@ def test_calibrate_solves_a_block_whose_equations_must_be_solved_jointly():
     )
     x_value, y_value = entries[:2]
 
-    blocks, _, _ = solve_order(system.evaluate_pattern()[:, :2])
+    blocks, _, _ = solve_order(system.pattern[:, :2])
     assert [block.unknowns.size for block in blocks] == [2]
     np.testing.assert_allclose(residual, 0.0, atol=1e-12)
     np.testing.assert_allclose([x_value + 2 * y_value, x_value * y_value], [7.0, 6.0])
@@ -180,3 +182,42 @@ def test_calibration_jacobian_columns_match_the_dense_jacobian_when_terms_share_
         ]
     )
     np.testing.assert_allclose(columns, expected)
+
+
+@pytest.mark.parametrize("as_matrix", [np.asarray, sp.csc_array], ids=["dense", "sparse"])
+def test_an_equation_implied_by_the_others_passes_the_check(as_matrix):
+    jacobian = as_matrix(np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0]]))
+
+    check_redundant_equations(
+        jacobian, np.zeros(3), np.array([2]), ["a", "b", "twice a"], atol=1e-10
+    )
+
+
+@pytest.mark.parametrize(
+    "jacobian, residual, message",
+    [
+        (
+            [[1.0, 0.0], [2.0, 0.0]],
+            [0.0, 0.5],
+            r"'twice a' does not hold at this point",
+        ),
+        (
+            [[1.0, 0.0], [0.0, 1.0]],
+            [0.0, 0.0],
+            r"'twice a' is not implied by the other equations",
+        ),
+    ],
+    ids=["nonzero_residual", "independent_row"],
+)
+@pytest.mark.parametrize("as_matrix", [np.asarray, sp.csc_array], ids=["dense", "sparse"])
+def test_an_equation_that_constrains_the_solution_fails_the_check(
+    jacobian, residual, message, as_matrix
+):
+    with pytest.raises(ValueError, match=message):
+        check_redundant_equations(
+            as_matrix(np.array(jacobian)),
+            np.array(residual),
+            np.array([1]),
+            ["a", "twice a"],
+            atol=1e-10,
+        )

@@ -104,7 +104,7 @@ def test_reverse_mode_system_and_path_tangent_match_the_dense_ones_for_matrix_an
 
     compressed, layout = compressed_jacobian(system, [X, y], [a, b])
     residual, jacobian = compile_sparse_system_and_jacobian(
-        system, [X, y], [a, b], compressed=compressed, layout=layout
+        system, [X, y], [a, b], compressed=compressed, layout=layout, pins=None
     )(x, theta)
     x_step = compile_sparse_path_tangent(
         system,
@@ -113,6 +113,7 @@ def test_reverse_mode_system_and_path_tangent_match_the_dense_ones_for_matrix_an
         compressed=compressed,
         layout=layout,
         linear_solver=sparse_linear_solver("superlu"),
+        pins=None,
     )(x, theta, theta_step)
     dense_jacobian, parameter_jacobian = pytensor.function(
         [x_flat, theta_flat], pt.jacobian(dense_system, [x_flat, theta_flat])
