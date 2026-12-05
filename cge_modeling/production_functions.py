@@ -292,6 +292,45 @@ def CobbDouglas(
 
         print(model.equation_names)
         # ['Production', 'Production: demand for K', 'Production: demand for L']
+
+    Mask what a SAM shows as empty. Services pay no capital, so ``factor_mask`` keeps their capital demand at zero
+    and drops capital from their technology. The nuclear sector has no activity, so ``output_mask`` drops its
+    production equation. Both masks read the SAM, so they follow its values through ``set_value``:
+
+    .. code-block:: python
+
+        import pandas as pd
+
+        import cge_modeling as cm
+
+        from cge_modeling.production_functions import CobbDouglas
+
+        sectors = ["Agr", "Ser", "Nuc"]
+        payments = pd.DataFrame([[4.0, 0.0, 0.0],
+                                 [6.0, 3.0, 0.0]],
+                                index=pd.Index(["Capital", "Labor"], name="factor"),
+                                columns=pd.Index(sectors, name="sector"))
+
+        with cm.CGEModel(coords={"sector": sectors}) as model:
+            Y = cm.Variable("Y", "sector", description="Output")
+            P = cm.Variable("P", "sector", description="Output price")
+            K = cm.Variable("K", "sector", description="Capital demand")
+            L = cm.Variable("L", "sector", description="Labor demand")
+            r = cm.Parameter("r", description="Rental rate of capital")
+            w = cm.Parameter("w", description="Wage")
+            alpha = cm.Parameter("alpha", "sector", description="Capital share")
+            A = cm.Parameter("A", "sector", description="Total factor productivity")
+            sam = cm.SymbolicSAM("sam", data=payments)
+
+            CobbDouglas("Production in <dim:sector>",
+                        output=Y,
+                        output_price=P,
+                        factors=[K, L],
+                        factor_prices=[r, w],
+                        factor_shares=[alpha],
+                        tfp=A,
+                        factor_mask=[sam.sel(factor="Capital").ne(0.0), True],
+                        output_mask=sam.sum("factor").ne(0.0))
     """
     model = modelcontext(model)
     _check_factors_named(factors)
@@ -418,6 +457,59 @@ def CES(
 
         print(model.unpacked_equation_names[:2])
         # ['Value added in Agr', 'Value added in Ind']
+
+    Mask what a SAM shows as empty. Services pay no capital, so ``factor_mask`` keeps their capital demand at zero.
+    The nuclear sector has no activity, so ``output_mask`` drops its zero-profit equation. Both masks read the SAM,
+    so they follow its values through ``set_value``. Calibration cannot determine the share of an absent factor or
+    the price of an absent output, so give them, with NaN for the entries to solve for:
+
+    .. code-block:: python
+
+        import numpy as np
+        import pandas as pd
+
+        import cge_modeling as cm
+
+        from cge_modeling.production_functions import CES
+
+        sectors = ["Agr", "Ser", "Nuc"]
+        payments = pd.DataFrame([[4.0, 0.0, 0.0],
+                                 [6.0, 3.0, 0.0]],
+                                index=pd.Index(["Capital", "Labor"], name="factor"),
+                                columns=pd.Index(sectors, name="sector"))
+
+        with cm.CGEModel(coords={"sector": sectors}) as model:
+            VA = cm.Variable("VA", "sector", description="Value added")
+            P_VA = cm.Variable("P_VA", "sector", description="Price of value added")
+            K = cm.Variable("K", "sector", description="Capital demand")
+            L = cm.Variable("L", "sector", description="Labor demand")
+            r = cm.Parameter("r", description="Rental rate of capital")
+            w = cm.Parameter("w", description="Wage")
+            alpha = cm.Parameter("alpha", "sector", description="Capital share")
+            VA_bar = cm.Parameter("VA_bar", "sector", description="Demand for value added")
+            sam = cm.SymbolicSAM("sam", data=payments)
+
+            CES("Value added in <dim:sector>",
+                output=VA,
+                output_price=P_VA,
+                factors=[K, L],
+                factor_prices=[r, w],
+                factor_shares=[alpha],
+                tfp=1.0,
+                epsilon=0.8,
+                factor_mask=[sam.sel(factor="Capital").ne(0.0), True],
+                output_mask=sam.sum("factor").ne(0.0))
+            cm.Equation("Demand for <dim:sector>", VA, VA_bar)
+
+        state = model.calibrate({"VA": payments.sum().values,
+                                 "K": payments.loc["Capital"].values,
+                                 "L": payments.loc["Labor"].values,
+                                 "r": 1.0,
+                                 "w": 1.0,
+                                 "P_VA": [np.nan, np.nan, 1.0],
+                                 "alpha": [np.nan, 0.0, 0.5]})
+        print(state["parameters"]["alpha"].values.round(3))
+        # [0.318 0.    0.5  ]
     """
     model = modelcontext(model)
     _check_factors_named(factors)
@@ -541,6 +633,45 @@ def CET(
 
         print(model.equation_names)
         # ['Transformation', 'Transformation: supply of E', 'Transformation: supply of D']
+
+    Mask the markets a SAM shows as empty. Mining sells only abroad, so ``product_mask`` keeps its domestic supply
+    at zero. The nuclear sector sells nothing, so ``output_mask`` drops its zero-profit equation:
+
+    .. code-block:: python
+
+        import pandas as pd
+
+        import cge_modeling as cm
+
+        from cge_modeling.production_functions import CET
+
+        sectors = ["Agr", "Min", "Nuc"]
+        sales = pd.DataFrame([[2.0, 5.0, 0.0],
+                              [8.0, 0.0, 0.0]],
+                             index=pd.Index(["Exports", "Domestic"], name="market"),
+                             columns=pd.Index(sectors, name="sector"))
+
+        with cm.CGEModel(coords={"sector": sectors}) as model:
+            X = cm.Variable("X", "sector", description="Domestic output")
+            P_X = cm.Variable("P_X", "sector", description="Price of domestic output")
+            E = cm.Variable("E", "sector", description="Exports")
+            D = cm.Variable("D", "sector", description="Domestic sales")
+            P_E = cm.Parameter("P_E", "sector", description="Export price")
+            P_D = cm.Variable("P_D", "sector", description="Domestic price")
+            beta = cm.Parameter("beta", "sector", description="Export share")
+            omega = cm.Parameter("omega", description="Elasticity of transformation")
+            sam = cm.SymbolicSAM("sam", data=sales)
+
+            CET("Transformation in <dim:sector>",
+                output=X,
+                output_price=P_X,
+                products=[E, D],
+                product_prices=[P_E, P_D],
+                product_shares=[beta],
+                tfp=1.0,
+                omega=omega,
+                product_mask=[True, sam.sel(market="Domestic").ne(0.0)],
+                output_mask=sam.sum("market").ne(0.0))
     """
     model = modelcontext(model)
     _check_factors_named(products)
@@ -661,6 +792,44 @@ def DixitStiglitz(
 
         print(model.equation_names)
         # ['Composite good', 'Composite good: demand for X']
+
+    Mask the origins a SAM shows as empty. Fuel has no home supply, so ``factor_mask``, built from the whole
+    purchase table, keeps that variety at zero. Nobody buys steel, so ``output_mask`` drops its zero-profit
+    equation:
+
+    .. code-block:: python
+
+        import pandas as pd
+
+        import cge_modeling as cm
+
+        from cge_modeling.production_functions import DixitStiglitz
+
+        goods = ["Food", "Fuel", "Steel"]
+        origins = ["Home", "EU", "Asia"]
+        purchases = pd.DataFrame([[5.0, 0.0, 0.0],
+                                  [2.0, 4.0, 0.0],
+                                  [1.0, 3.0, 0.0]],
+                                 index=pd.Index(origins, name="origin"),
+                                 columns=pd.Index(goods, name="good"))
+
+        with cm.CGEModel(coords={"good": goods, "origin": origins}) as model:
+            Q = cm.Variable("Q", "good", description="Composite of each good")
+            P_Q = cm.Variable("P_Q", "good", description="Price index of the composite")
+            M = cm.Variable("M", ["origin", "good"], description="Purchases of each good by origin")
+            P_M = cm.Parameter("P_M", ["origin", "good"], description="Price of each good by origin")
+            epsilon = cm.Parameter("epsilon", description="Elasticity of substitution between origins")
+            sam = cm.SymbolicSAM("sam", data=purchases)
+
+            DixitStiglitz("Composite of <dim:good>",
+                          output=Q,
+                          output_price=P_Q,
+                          factor=M,
+                          factor_price=P_M,
+                          factor_dim="origin",
+                          epsilon=epsilon,
+                          factor_mask=sam.ne(0.0),
+                          output_mask=sam.sum("origin").ne(0.0))
     """
     model = modelcontext(model)
     _check_factors_named([factor])
@@ -778,6 +947,43 @@ def Leontief(
 
         print(model.equation_names)
         # ['Intermediate bundle in <dim:j>', 'Intermediate bundle in <dim:j>: demand for X']
+
+    Mask the empty cells of an input-output table. ``factor_mask``, built from the whole table, keeps each empty
+    input at zero. The nuclear sector buys no intermediate inputs, so ``output_mask`` drops its zero-profit
+    equation:
+
+    .. code-block:: python
+
+        import pandas as pd
+
+        import cge_modeling as cm
+
+        from cge_modeling.production_functions import Leontief
+
+        goods = ["Agr", "Ind", "Nuc"]
+        flows = pd.DataFrame([[1.0, 2.0, 0.0],
+                              [0.0, 3.0, 0.0],
+                              [0.0, 0.0, 0.0]],
+                             index=pd.Index(goods, name="i"),
+                             columns=pd.Index(goods, name="j"))
+
+        with cm.CGEModel(coords={"i": goods, "j": goods}) as model:
+            Z = cm.Variable("Z", "j", description="Intermediate input bundle of each sector")
+            P_Z = cm.Variable("P_Z", "j", description="Price of the bundle")
+            X = cm.Variable("X", ["i", "j"], description="Input of good i used by sector j")
+            P = cm.Parameter("P", "i", description="Price of each good")
+            a = cm.Parameter("a", ["i", "j"], description="Input-output coefficients")
+            sam = cm.SymbolicSAM("sam", data=flows)
+
+            Leontief("Intermediate bundle in <dim:j>",
+                     output=Z,
+                     output_price=P_Z,
+                     factors=[X],
+                     factor_prices=[P],
+                     factor_shares=[a],
+                     factor_dim="i",
+                     factor_mask=[sam.ne(0.0)],
+                     output_mask=sam.sum("i").ne(0.0))
     """
     model = modelcontext(model)
     _check_factors_named(factors)
