@@ -8,6 +8,7 @@ import pytensor
 
 from pytensor import tensor as pt
 from pytensor.compile import Function
+from pytensor.compile.mode import Mode
 from pytensor.graph import rewrite_graph
 
 from cge_modeling import CGEModel
@@ -31,6 +32,7 @@ from cge_modeling.compile.sparse import (
     compressed_jacobian,
     sparse_linear_solver,
 )
+from cge_modeling.sparsity import jacobian_sparsity_vjp
 
 _log = logging.getLogger(__name__)
 
@@ -60,6 +62,50 @@ def xtensor_cge_primitives_to_pytensor(
     system.name = "equations"
 
     return system, variables, parameters
+
+
+def pin_equations(
+    system: pt.TensorVariable,
+    variables: list[pt.TensorVariable],
+    *,
+    pinned: pt.TensorLike,
+    unknowns: pt.TensorLike,
+    values: pt.TensorLike,
+) -> pt.TensorVariable:
+    """
+    Return ``system`` with each equation where ``pinned`` is True replaced by ``x[unknown] - value``.
+
+    Parameters
+    ----------
+    system : TensorVariable
+        Flat vector of model residuals.
+    variables : list of TensorVariable
+        Variables of the system, whose raveled concatenation ``x`` the entries of ``unknowns`` index.
+    pinned : TensorVariable or ndarray
+        Boolean vector, one entry per equation, True where the equation is replaced.
+    unknowns : TensorVariable or ndarray
+        Integer vector, one entry per equation, the position in ``x`` of the unknown each replaced equation pins.
+    values : TensorVariable or ndarray
+        Vector, one entry per equation, the value each replaced equation pins its unknown to.
+    """
+    pinned_unknowns = pt.concatenate([variable.ravel() for variable in variables])[unknowns]
+    return cast(pt.TensorVariable, pt.where(pinned, pinned_unknowns - values, system))
+
+
+def compile_data_pattern_function(cge_model: CGEModel, mode: str | Mode | None = None) -> Function:
+    """
+    Compile ``f(x, theta)``, the structural sparsity pattern of the model's Jacobian at the current values of its data.
+
+    Data are read each time the function runs, so a mask built from data removes the entries it zeroes.
+    """
+    system, variables, parameters = xtensor_cge_primitives_to_pytensor(cge_model)
+    data = [cge_model.get(name) for name in cge_model.data_names]
+    return compile_with_packed_inputs(
+        [("x", variables), ("theta", parameters)],
+        jacobian_sparsity_vjp(system, variables, fixed_inputs=data),
+        mode=mode,
+        on_unused_input="ignore",
+    )
 
 
 def make_jvp(
@@ -210,7 +256,21 @@ def compile_pytensor_cge_functions(
 
     system, variables, parameters = xtensor_cge_primitives_to_pytensor(cge_model)
     if use_sparse_matrices:
+        # The layout is fixed when compiling, so it comes from the system without pins, which are patched in per call.
         compressed, layout = compressed_jacobian(system, variables, parameters)
+    sparse_pins = None
+    if cge_model._equation_pins is not None:
+        pinned_equations, pinned_unknowns, pinned_values = cge_model._equation_pins
+        sparse_pins = cast(
+            tuple[pt.TensorVariable, pt.TensorVariable], (pinned_equations, pinned_unknowns)
+        )
+        system = pin_equations(
+            system,
+            variables,
+            pinned=pinned_equations,
+            unknowns=pinned_unknowns,
+            values=pinned_values,
+        )
 
     # Always compile the system -- used to check residuals
     f_system = compile_with_packed_inputs(
@@ -236,7 +296,7 @@ def compile_pytensor_cge_functions(
             parameters,
             compressed=compressed,
             layout=layout,
-            pins=None,
+            pins=sparse_pins,
             mode=mode,
         )
     elif "root" in functions_to_compile:
@@ -273,7 +333,7 @@ def compile_pytensor_cge_functions(
                 compressed=compressed,
                 layout=layout,
                 linear_solver=linear_solver,
-                pins=None,
+                pins=sparse_pins,
                 mode=mode,
             )
         else:
@@ -289,4 +349,13 @@ def compile_pytensor_cge_functions(
             shapes=[obj.type.shape for obj in variables + parameters],
         )
 
-    return f_system, f_jac, f_resid, f_grad, f_hess, f_hessp, f_path, f_sparse_system_and_jac
+    return (
+        f_system,
+        f_jac,
+        f_resid,
+        f_grad,
+        f_hess,
+        f_hessp,
+        f_path,
+        f_sparse_system_and_jac,
+    )

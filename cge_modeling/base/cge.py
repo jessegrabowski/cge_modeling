@@ -8,6 +8,7 @@ import warnings
 
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
 from numbers import Integral
@@ -207,6 +208,8 @@ class CGEModel:
         self.f_jac: Callable | None = None
         self.f_path: Callable | None = None
         self.f_sparse_system_and_jac: Callable | None = None
+        self.f_pattern: Callable | None = None
+        self._equation_pins: tuple[SharedVariable, SharedVariable, SharedVariable] | None = None
 
     @property
     def n_variables(self) -> int:
@@ -514,6 +517,7 @@ class CGEModel:
         self.f_jac = None
         self.f_path = None
         self.f_sparse_system_and_jac = None
+        self.f_pattern = None
 
     def _register_model_object(
         self,
@@ -790,6 +794,7 @@ class CGEModel:
         compile_list = list(_parse_compile_kwarg(functions_to_compile) or [])
 
         compile_mode = _compile_mode(mode)
+        self._create_equation_pins()
 
         (
             self.f_system,
@@ -822,6 +827,118 @@ class CGEModel:
         self.mode = compile_mode
 
         return self
+
+    def _create_equation_pins(self) -> None:
+        """
+        Create the shared state that replaces equations with pins on unknowns, for models whose data can change.
+
+        Only data can zero an equation's dependence on an unknown. A model without shared data never needs a pin that
+        changes after compiling, so it compiles its system unchanged and frozen models keep sharing compiled functions.
+        A model keeps its pins across compiles, so compiling the same graph again hits the compile cache.
+        """
+        if not self._has_shared_data():
+            self._equation_pins = None
+            return
+        if (
+            self._equation_pins is not None
+            and self._equation_pins[0].get_value().size == self.n_equations
+        ):
+            return
+        self._equation_pins = (
+            shared(np.zeros(self.n_equations, dtype=bool), name="pinned_equations"),
+            shared(np.zeros(self.n_equations, dtype="int64"), name="pinned_unknowns"),
+            shared(np.zeros(self.n_equations), name="pinned_values"),
+        )
+
+    def _has_shared_data(self) -> bool:
+        return any(isinstance(self.get(name), SharedVariable) for name in self.data_names)
+
+    def _free_unknowns(
+        self, x: np.ndarray, theta: np.ndarray, atol: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Find the unknowns that no equation determines at the current data, and the equations to replace with pins.
+
+        Parameters
+        ----------
+        x : ndarray
+            Flat variable values at which to check that the replaced equations hold and the others imply them.
+        theta : ndarray
+            Flat parameter values at that point.
+        atol : float
+            Largest absolute residual that counts as holding.
+
+        Returns
+        -------
+        equations : ndarray of int
+            Positions of the equations to replace, empty for a model without shared data.
+        unknowns : ndarray of int
+            Position in ``x`` of the unknown each replaced equation pins.
+        """
+        # The compile modules and cge_modeling.tools.calibration import this module.
+        from cge_modeling.compile.pytensor import compile_data_pattern_function
+        from cge_modeling.tools.calibration import check_redundant_equations, solve_order
+
+        if self._equation_pins is None:
+            return np.array([], dtype=int), np.array([], dtype=int)
+        if self.f_pattern is None:
+            self.f_pattern = compile_data_pattern_function(self, mode=self.mode)
+        _, equations, unknowns = solve_order(np.asarray(self.f_pattern(x, theta), dtype=bool))
+        if not equations.size:
+            return equations, unknowns
+
+        if self.f_jac is None and self.f_sparse_system_and_jac is None:
+            self._compile_missing({"root"}, compile_kwargs=None)
+        if self.f_sparse_system_and_jac is not None:
+            residual, jacobian = self.f_sparse_system_and_jac(x, theta)
+        else:
+            residual = np.asarray(self._compiled_function("f_system")(x, theta))
+            jacobian = np.asarray(self._compiled_function("f_jac")(x, theta))
+        check_redundant_equations(
+            jacobian, residual, equations, self.unpacked_equation_names, atol=atol
+        )
+        return equations, unknowns
+
+    @contextmanager
+    def _pinned(self, x: np.ndarray, equations: np.ndarray, unknowns: np.ndarray) -> Iterator[None]:
+        """Replace ``equations`` with pins holding ``unknowns`` at their values in ``x``, until the block exits."""
+        if self._equation_pins is None or not equations.size:
+            yield
+            return
+        pinned_equations, pinned_unknowns, pinned_values = self._equation_pins
+        pinned = np.zeros(self.n_equations, dtype=bool)
+        positions = np.zeros(self.n_equations, dtype="int64")
+        values = np.zeros(self.n_equations)
+        pinned[equations] = True
+        positions[equations] = unknowns
+        values[equations] = x[unknowns]
+        pinned_unknowns.set_value(positions)
+        pinned_values.set_value(values)
+        pinned_equations.set_value(pinned)
+        try:
+            yield
+        finally:
+            pinned_equations.set_value(np.zeros(self.n_equations, dtype=bool))
+
+    def _warn_unless_replaced_equations_hold(
+        self, solution: xr.DataTree, replaced_equations: np.ndarray, atol: float
+    ) -> None:
+        """Warn when an equation replaced by a pin during the simulation does not hold at its ``solution``."""
+        if not replaced_equations.size:
+            return
+        x, theta = variable_dict_to_flat_array(
+            _final_state(solution), self.variables, self.parameters
+        )
+        residual = np.asarray(self._compiled_function("f_system")(x, theta))[replaced_equations]
+        failing = [
+            self.unpacked_equation_names[equation]
+            for equation in replaced_equations[np.abs(residual) > atol]
+        ]
+        if failing:
+            warnings.warn(
+                f"{subject_with_verb(failing, singular='does', plural='do')} not hold at the solution, so the result is "
+                "not an equilibrium of the model. The simulation held an unknown fixed in place of each one."
+            )
 
     def _merged_compile_settings(self, compile_kwargs: dict[str, Any] | None) -> dict[str, Any]:
         """Return the settings of the model's last compile, overridden by ``compile_kwargs``."""
@@ -1824,6 +1941,11 @@ class CGEModel:
         Simulate a shock: move some parameters from their values in ``initial_state`` to new ones, and solve for the
         equilibrium at the new values.
 
+        Where a mask on the model's data leaves an unknown that no equation determines, such as the price of a good the
+        data show as absent, the unknown keeps its value from ``initial_state``. It is held there in place of an equation
+        the other equations imply, for the length of the simulation. When several unknowns share the equations that
+        would determine them, a maximum matching of equations to unknowns picks which of them keep their values.
+
         Parameters
         ----------
         initial_state : dict of str to ndarray or xr.DataTree
@@ -2015,17 +2137,19 @@ class CGEModel:
                 f"initial_state contains values for variables or parameters not in the model: {', '.join(unknown_objs)}"
             )
 
+        equilibrium_tol = optimizer_kwargs.get("equilibrium_tol", 1e-6)
+        residual_atol = float(np.sqrt(equilibrium_tol))
+        x0, theta0 = variable_dict_to_flat_array(x0_var_param, self.variables, self.parameters)
         if from_tree:
-            x0, theta0 = variable_dict_to_flat_array(x0_var_param, self.variables, self.parameters)
             squared_error = float(
                 np.sum(np.asarray(self._compiled_function("f_system")(x0, theta0)) ** 2)
             )
-            equilibrium_tol = optimizer_kwargs.get("equilibrium_tol", 1e-6)
             if squared_error >= equilibrium_tol:
                 raise ValueError(
                     f"initial_state is not an equilibrium: its sum of squared residuals is {squared_error:.3e}, above "
                     f"equilibrium_tol={equilibrium_tol:g}."
                 )
+        replaced_equations, pinned_unknowns = self._free_unknowns(x0, theta0, atol=residual_atol)
 
         initial_values = deepcopy(x0_var_param)
         final_param_dict = create_final_param_dict(
@@ -2043,7 +2167,7 @@ class CGEModel:
             self._statistic_headings(statistics_mode),
             enabled=optimizer_kwargs.pop("progressbar", True),
         )
-        with progress:
+        with progress, self._pinned(x0, replaced_equations, pinned_unknowns):
             if use_path_approximation:
                 idata_path = self._solve_with_path(
                     x0_var_param,
@@ -2113,6 +2237,12 @@ class CGEModel:
                         equation_names=self.unpacked_equation_names,
                     )
                 )
+
+        self._warn_unless_replaced_equations_hold(
+            groups["optimizer" if use_optimizer else "path"],
+            replaced_equations,
+            atol=residual_atol,
+        )
 
         result = xr.DataTree.from_dict(groups)
         if save_results:

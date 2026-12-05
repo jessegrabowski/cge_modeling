@@ -4,6 +4,7 @@ import pickle
 
 import numpy as np
 import pandas as pd
+import pytensor.xtensor.math as pxm
 import pytest
 import xarray as xr
 import xarray.testing as xr_testing
@@ -926,6 +927,217 @@ def test_compute_deterministics_needs_a_deterministic():
 
     with pytest.raises(ValueError, match="The model has no deterministics"):
         cm.compute_deterministics(state, model=model)
+
+
+def absent_price_model():
+    purchases = pd.DataFrame(
+        [[3.0], [0.0]],
+        index=pd.Index(["a", "b"], name="i"),
+        columns=pd.Index(["household"], name="buyer"),
+    )
+    with CGEModel(coords={"i": ["a", "b"]}) as model:
+        x = cm.Variable("x", dims="i")
+        p = cm.Variable("p", dims="i")
+        c = cm.Parameter("c", dims="i")
+        active = SymbolicSAM("sam", data=purchases).sel(buyer="household").ne(0.0)
+        cm.Equation("Supply of <dim:i>", x, c)
+        cm.Equation("Price of <dim:i>", pxm.where(active, p * x, 1.0), 1.0)
+    return model
+
+
+@pytest.mark.parametrize(
+    "solver",
+    [
+        {"use_path_approximation": False},
+        {"use_path_approximation": False, "optimizer_mode": "minimize"},
+        {"use_optimizer": False, "n_path_steps": 20},
+    ],
+    ids=["root", "minimize", "path"],
+)
+def test_a_simulation_pins_a_price_that_no_equation_determines(solver):
+    model = absent_price_model()
+    state = {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])}
+
+    result = model.simulate(
+        state, final_values={"c": np.array([4.0, 3.0])}, progressbar=False, verbose=False, **solver
+    )
+    final = result["path" if solver.get("use_optimizer") is False else "optimizer"]["variables"]
+
+    np.testing.assert_allclose(final["x"].isel(step=-1), [4.0, 3.0])
+    np.testing.assert_allclose(final["p"].isel(step=-1), [0.25, 7.0], rtol=1e-6)
+
+
+def test_pins_follow_the_data_from_one_simulation_to_the_next():
+    model = absent_price_model()
+    shock = {"use_path_approximation": False, "progressbar": False, "verbose": False}
+    model.simulate(
+        {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])},
+        final_values={"c": np.array([4.0, 3.0])},
+        **shock,
+    )
+    model.get("sam").set_value(np.array([[3.0], [2.0]]))
+    misses = compile_cache_info().misses
+
+    result = model.simulate(
+        {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 1 / 3]), "c": np.array([2.0, 3.0])},
+        final_values={"c": np.array([4.0, 5.0])},
+        **shock,
+    )
+
+    np.testing.assert_allclose(result["optimizer"]["variables"]["p"].isel(step=-1), [0.25, 0.2])
+    assert compile_cache_info().misses == misses
+
+
+def test_compiling_a_model_with_shared_data_again_hits_the_compile_cache():
+    model = absent_price_model().compile(functions_to_compile=["root"])
+    misses = compile_cache_info().misses
+
+    model.compile(functions_to_compile=["root"])
+
+    assert compile_cache_info().misses == misses
+
+
+def test_a_simulation_pins_a_price_between_checkpoints():
+    model = absent_price_model()
+    state = {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])}
+
+    result = model.simulate(
+        state,
+        final_values={"c": np.array([4.0, 3.0])},
+        n_path_steps=20,
+        solve_every=5,
+        use_optimizer=False,
+        progressbar=False,
+        verbose=False,
+    )
+
+    np.testing.assert_allclose(result["path"]["variables"]["p"].isel(step=-1), [0.25, 7.0])
+
+
+@pytest.mark.parametrize(
+    "solver",
+    [{"use_path_approximation": False}, {"use_optimizer": False, "n_path_steps": 20}],
+    ids=["root", "path"],
+)
+def test_a_sparse_simulation_pins_a_price_its_replaced_equation_does_not_contain(solver):
+    purchases = pd.DataFrame(
+        [[3.0], [0.0]],
+        index=pd.Index(["a", "b"], name="i"),
+        columns=pd.Index(["household"], name="buyer"),
+    )
+    with CGEModel(coords={"i": ["a", "b"]}) as model:
+        x = cm.Variable("x", dims="i")
+        p = cm.Variable("p", dims="i")
+        c = cm.Parameter("c", dims="i")
+        active = SymbolicSAM("sam", data=purchases).sel(buyer="household").ne(0.0)
+        cm.Equation("Supply of <dim:i>", x, c)
+        cm.Equation("Budget", pxm.where(active, p * x, 0.0).sum("i"), 1.0)
+        cm.Equation("Total", x.sum("i"), c.sum("i"))
+    model.compile(functions_to_compile=["root", "path"], use_sparse_matrices=True)
+    state = {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])}
+
+    result = model.simulate(
+        state, final_values={"c": np.array([4.0, 3.0])}, progressbar=False, verbose=False, **solver
+    )
+    final = result["path" if solver.get("use_optimizer") is False else "optimizer"]["variables"]
+
+    np.testing.assert_allclose(final["p"].isel(step=-1), [0.25, 7.0], rtol=1e-6)
+
+
+def test_a_calibrated_state_with_a_free_price_simulates_along_the_path():
+    model = absent_price_model()
+    state = model.calibrate({"c": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0])})
+
+    result = model.simulate(
+        state,
+        final_values={"c": np.array([4.0, 3.0])},
+        use_optimizer=False,
+        n_path_steps=20,
+        progressbar=False,
+        verbose=False,
+    )
+
+    np.testing.assert_allclose(result["path"]["variables"]["p"].isel(step=-1), [0.25, 7.0])
+
+
+def test_a_simulation_rejects_an_initial_state_where_a_replaced_equation_does_not_hold():
+    purchases = pd.DataFrame(
+        [[3.0], [0.0]],
+        index=pd.Index(["a", "b"], name="i"),
+        columns=pd.Index(["household"], name="buyer"),
+    )
+    with CGEModel(coords={"i": ["a", "b"]}) as model:
+        x = cm.Variable("x", dims="i")
+        p = cm.Variable("p", dims="i")
+        c = cm.Parameter("c", dims="i")
+        active = SymbolicSAM("sam", data=purchases).sel(buyer="household").ne(0.0)
+        cm.Equation("Supply of <dim:i>", x, c)
+        cm.Equation("Price of <dim:i>", pxm.where(active, p * x, x), 1.0)
+    state = {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])}
+
+    with pytest.raises(ValueError, match="'Price of b' does not hold at this point"):
+        model.simulate(state, final_values={"c": np.array([4.0, 3.0])}, progressbar=False)
+
+
+def test_a_simulation_leaves_the_compiled_system_without_pins():
+    model = absent_price_model()
+    model.simulate(
+        {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])},
+        final_values={"c": np.array([4.0, 3.0])},
+        use_path_approximation=False,
+        progressbar=False,
+        verbose=False,
+    )
+    x, theta = variable_dict_to_flat_array(
+        {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 99.0]), "c": np.array([2.0, 3.0])},
+        model.variables,
+        model.parameters,
+    )
+
+    np.testing.assert_allclose(model.f_system(x, theta), [0.0, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(np.asarray(model.f_jac(x, theta))[3], [0.0, 0.0, 0.0, 0.0])
+
+
+def test_a_simulation_warns_when_the_shock_breaks_a_replaced_equation():
+    purchases = pd.DataFrame(
+        [[3.0], [0.0]],
+        index=pd.Index(["a", "b"], name="i"),
+        columns=pd.Index(["household"], name="buyer"),
+    )
+    with CGEModel(coords={"i": ["a", "b"]}) as model:
+        x = cm.Variable("x", dims="i")
+        p = cm.Variable("p", dims="i")
+        c = cm.Parameter("c", dims="i")
+        k = cm.Parameter("k", dims="i")
+        active = SymbolicSAM("sam", data=purchases).sel(buyer="household").ne(0.0)
+        cm.Equation("Supply of <dim:i>", x, c)
+        cm.Equation("Price of <dim:i>", pxm.where(active, p * x, k), 1.0)
+    state = {
+        "x": np.array([2.0, 3.0]),
+        "p": np.array([0.5, 7.0]),
+        "c": np.array([2.0, 3.0]),
+        "k": np.array([1.0, 1.0]),
+    }
+
+    with pytest.warns(UserWarning, match="'Price of b' does not hold at the solution"):
+        model.simulate(
+            state,
+            final_values={"k": np.array([1.0, 2.0])},
+            use_path_approximation=False,
+            progressbar=False,
+            verbose=False,
+        )
+
+
+def test_a_model_without_shared_data_compiles_no_pins():
+    with CGEModel() as plain:
+        y = cm.Variable("y")
+        a = cm.Parameter("a")
+        cm.Equation("Scale", y, 2 * a)
+
+    for model in [cm.freeze_data(absent_price_model()), plain]:
+        model.compile(functions_to_compile=["root"])
+        assert model._equation_pins is None
 
 
 def sam_scaled_model():
