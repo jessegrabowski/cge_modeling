@@ -406,18 +406,23 @@ class CGEModel:
                 cloned_object.owner.inputs[0]
             )
 
+        # One replacement over every expression keeps subgraphs the equations share, such as a mask, shared in the copy.
+        expressions = [
+            *(side for equation in self.equations for side in (equation.lhs, equation.rhs)),
+            *(
+                self._deterministic_expressions[deterministic.name]
+                for deterministic in self.deterministics
+            ),
+        ]
+        replaced = iter(graph_replace(expressions, replace=replacements, strict=False))
+
         for equation in self.equations:
-            lhs, rhs = graph_replace(
-                [equation.lhs, equation.rhs], replace=replacements, strict=False
+            clone._register_model_equation(
+                name=equation.name, lhs=next(replaced), rhs=next(replaced)
             )
-            clone._register_model_equation(name=equation.name, lhs=lhs, rhs=rhs)
 
         for deterministic in self.deterministics:
-            expression = graph_replace(
-                self._deterministic_expressions[deterministic.name],
-                replace=replacements,
-                strict=False,
-            )
+            expression = next(replaced)
             clone._register_deterministic(
                 name=deterministic.name,
                 expression=expression,
