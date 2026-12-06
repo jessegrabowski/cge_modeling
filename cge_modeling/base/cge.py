@@ -136,6 +136,27 @@ def _judge_equilibrium(
     return res
 
 
+def _sparse_root_kwargs(optimizer_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Return ``optimizer_kwargs`` with its scipy ``root`` options translated into ``sparse_root`` arguments."""
+    options = optimizer_kwargs.get("options", {})
+    untranslatable = sorted(set(options) - {"xtol"})
+    if untranslatable:
+        raise ValueError(
+            f"Of scipy's root options, {subject_with_verb(untranslatable, singular='has', plural='have')} no "
+            "sparse_root equivalent. This model was compiled with use_sparse_matrices=True, so pass sparse_root's "
+            "tol, f_tol, x_tol or maxiter directly, or compile with use_sparse_matrices=False to use scipy's root."
+        )
+
+    kwargs = {name: value for name, value in optimizer_kwargs.items() if name != "options"}
+    if "xtol" in options:
+        if "x_tol" in kwargs:
+            raise ValueError(
+                "x_tol and options['xtol'] both set sparse_root's step tolerance. Pass x_tol alone."
+            )
+        kwargs["x_tol"] = options["xtol"]
+    return kwargs
+
+
 def _final_state(tree: xr.DataTree) -> dict[str, np.ndarray]:
     """Return the values of every variable and parameter at the last step of a simulation group."""
     if "step" in tree["variables"].dims:
@@ -726,7 +747,7 @@ class CGEModel:
         functions_to_compile: CompiledFunctions | Sequence[CompiledFunctions] | None = "all",
         step_method: StepMethod = DEFAULT_STEP_METHOD,
         use_scan_path: bool = False,
-        use_sparse_matrices: bool = False,
+        use_sparse_matrices: bool = True,
         sparse_solver: SparseSolver = "superlu",
         vectorize_jacobian: bool = True,
     ) -> "CGEModel":
@@ -748,7 +769,7 @@ class CGEModel:
         use_scan_path : bool, optional
             Build the path as a single scan graph. Default is False.
         use_sparse_matrices : bool, optional
-            Build the Jacobian as a sparse matrix and find roots with ``sparse_root``. Default is False.
+            Build the Jacobian as a sparse matrix and find roots with ``sparse_root``. Default is True.
         sparse_solver : {"superlu", "umfpack"}, optional
             Direct solver for the sparse linear systems of the path and of ``sparse_root``'s default Newton
             direction. ``"superlu"`` ships with SciPy. ``"umfpack"`` needs the optional ``scikit-umfpack`` package
@@ -1721,6 +1742,7 @@ class CGEModel:
                     "This model was compiled with use_sparse_matrices=True, so roots are found by sparse_root. "
                     "Pass a sparse_root strategy as `solver=` instead of `method=`."
                 )
+            optimizer_kwargs = _sparse_root_kwargs(optimizer_kwargs)
             if "solver" not in optimizer_kwargs:
                 linear_solver = sparse_linear_solver(self._compile_settings["sparse_solver"])
                 optimizer_kwargs["solver"] = default_root_solver(linear_solver=linear_solver)

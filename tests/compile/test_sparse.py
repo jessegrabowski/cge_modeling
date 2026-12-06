@@ -144,7 +144,7 @@ def test_reverse_mode_system_and_path_tangent_match_the_dense_ones_for_matrix_an
     ids=["model_1", "model_2", "model_3", "model_4", "model_5"],
 )
 def test_sparse_jacobian_matches_the_dense_jacobian(build, calibrated_values):
-    dense = build().compile(functions_to_compile=["root"])
+    dense = build().compile(functions_to_compile=["root"], use_sparse_matrices=False)
     sparse = build().compile(functions_to_compile=["root"], use_sparse_matrices=True)
     x, theta = variable_dict_to_flat_array(calibrated_values(), dense.variables, dense.parameters)
     x = x * np.random.default_rng(0).uniform(0.9, 1.1, size=x.shape)
@@ -165,7 +165,7 @@ def test_sparse_jacobian_matches_the_dense_jacobian(build, calibrated_values):
     ids=["model_1", "model_2"],
 )
 def test_sparse_simulation_matches_the_dense_simulation(model_id, build, calibrated_values):
-    dense = load_and_cache_model(model_id)
+    dense = load_and_cache_model(model_id, use_sparse_matrices=False)
     sparse = build().compile(functions_to_compile=["root", "path"], use_sparse_matrices=True)
     initial_state = calibrated_values()
     shock = {"L_s": 0.1}
@@ -291,4 +291,44 @@ def test_sparse_root_rejects_any_scipy_method(method):
             use_path_approximation=False,
             method=method,
             progressbar=False,
+        )
+
+
+def test_sparse_root_takes_the_scipy_xtol_option_as_its_step_tolerance():
+    model = build_model_1().compile(functions_to_compile=["root"], use_sparse_matrices=True)
+    initial_state = calibrate_model_1(**model_1_data)
+
+    with pytest.warns(UserWarning, match="Optimizer did not converge"):
+        result = model.simulate(
+            initial_state,
+            final_delta_pct={"L_s": 0.5},
+            use_path_approximation=False,
+            options={"xtol": 1e3},
+            progressbar=False,
+            verbose=False,
+        )
+
+    assert result["optimizer_result"].nit == 1
+    assert not result["optimizer_result"].converged
+
+
+@pytest.mark.parametrize(
+    "root_kwargs, message",
+    [
+        ({"options": {"maxfev": 2}}, "'maxfev' has no sparse_root equivalent"),
+        ({"x_tol": 1e-12, "options": {"xtol": 1e3}}, "Pass x_tol alone"),
+    ],
+    ids=["no_equivalent", "xtol_alongside_x_tol"],
+)
+def test_sparse_root_rejects_scipy_options_it_cannot_honor(root_kwargs, message):
+    model = build_model_1().compile(functions_to_compile=["root"], use_sparse_matrices=True)
+    initial_state = calibrate_model_1(**model_1_data)
+
+    with pytest.raises(ValueError, match=message):
+        model.simulate(
+            initial_state,
+            final_delta_pct={"L_s": 0.1},
+            use_path_approximation=False,
+            progressbar=False,
+            **root_kwargs,
         )

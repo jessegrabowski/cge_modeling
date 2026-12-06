@@ -366,7 +366,7 @@ def test_an_absent_factor_gives_zero_quantity_with_finite_derivatives(block, fac
     system, variables, parameters = xtensor_cge_primitives_to_pytensor(model)
     *inputs, x_step = path_tangent(system, variables, parameters, vectorize_jacobian=False)
     f_tangent = pytensor.function(inputs, x_step)
-    model.compile(functions_to_compile=["root"])
+    model.compile(functions_to_compile=["root"], use_sparse_matrices=False)
 
     point = {"Y": 1.0, "P_Y": 1.0, "K": 0.0, "L": 1.0, "alpha": 0.0, "r": 1.0, "w": 1.0}
     x, theta = variable_dict_to_flat_array(point, model.variables, model.parameters)
@@ -399,7 +399,7 @@ def test_a_block_whose_factors_are_all_present_builds_no_switch(block, factor_ma
 def test_an_absent_output_drops_its_price_and_zeroes_its_factors(block):
     model = two_factor_block(
         block, lambda alpha: [alpha, 1 - alpha], output_mask=lambda: capital_payment_cell().ne(0.0)
-    ).compile(functions_to_compile=["root"])
+    ).compile(functions_to_compile=["root"], use_sparse_matrices=False)
     point = {"Y": 1.0, "P_Y": 3.0, "K": 0.0, "L": 0.0, "alpha": 0.5, "r": 1.0, "w": 1.0}
     x, theta = variable_dict_to_flat_array(point, model.variables, model.parameters)
     jacobian = np.asarray(model.f_jac(x, theta))
@@ -433,7 +433,7 @@ def test_an_output_mask_over_some_sectors_drops_only_their_prices():
             output_mask=SymbolicSAM("sam", data=outputs).sel(account="Output").ne(0.0),
         )
         cm.Equation("Bundle target in <dim:j>", Z, 1.0)
-    model.compile(functions_to_compile=["root"])
+    model.compile(functions_to_compile=["root"], use_sparse_matrices=False)
     point = {
         "Z": np.ones(2),
         "P_Z": np.array([1.5, 7.0]),
@@ -595,7 +595,7 @@ def variety_block(mask_kind):
     ids=["CES", "CET", "DixitStiglitz"],
 )
 def test_a_mask_that_varies_by_element_gives_finite_derivatives(build, point, mask_kind):
-    model = build(mask_kind).compile(functions_to_compile=["root"])
+    model = build(mask_kind).compile(functions_to_compile=["root"], use_sparse_matrices=False)
     point = {"Y": 1.0, "P_Y": 1.0, **point}
     values = {
         obj.name: np.broadcast_to(point[obj.name], model.get_shape(obj.name))
