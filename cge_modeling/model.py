@@ -139,8 +139,9 @@ def replace_data(model: CGEModel, data: Mapping[str, ArrayLike]) -> CGEModel:
     model : CGEModel
         The model whose data to replace. It is left unchanged.
     data : mapping of str to array_like
-        New value of each named datum, with the shape its dims give. A datum declared without values takes them
-        here.
+        New value of each named datum, with the shape its dims give. A pandas or xarray value is aligned to the
+        model's coords by its labels. Any other value is taken in the order of the coords. Values are cast to the
+        dtype the datum was built with, and a datum declared without values takes them here.
 
     Returns
     -------

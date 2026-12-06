@@ -214,6 +214,72 @@ def _as_index(labels: Sequence[Any] | pd.Index) -> pd.Index:
     return labels if isinstance(labels, pd.Index) else pd.Index(labels)
 
 
+def values_in_coords(
+    name: str, value: Any, dims: Sequence[str], coords: Mapping[str, Sequence[Any] | pd.Index]
+) -> np.ndarray:
+    """
+    Return ``value`` as an array ordered by ``coords`` along ``dims``.
+
+    A pandas or xarray ``value`` is aligned by its labels, so it may list them in any order. An xarray dim without
+    labels, and any other value, is taken in the order it is given.
+
+    Parameters
+    ----------
+    name : str
+        Name of the datum, for error messages.
+    value : array_like, pandas.Series, pandas.DataFrame or xarray.DataArray
+        The new values.
+    dims : sequence of str
+        Dims of the datum, in order.
+    coords : mapping of str to sequence or pandas.Index
+        Labels of each dim, such as a model's coords.
+
+    Returns
+    -------
+    values : ndarray
+        ``value`` with its axes in ``dims`` order and each axis in the order of ``coords``.
+    """
+    if isinstance(value, xr.DataArray):
+        if set(map(str, value.dims)) != set(dims):
+            raise ValueError(
+                f"Data {name!r} has dims {list(dims)}, but the new values have dims {list(value.dims)}."
+            )
+        value = value.transpose(*dims)
+        axis_labels = [value.indexes.get(dim) for dim in dims]
+    elif isinstance(value, pd.DataFrame | pd.Series):
+        axis_labels = (
+            [value.index] if isinstance(value, pd.Series) else [value.index, value.columns]
+        )
+        if len(axis_labels) != len(dims):
+            raise ValueError(
+                f"Data {name!r} has dims {list(dims)}, but the new values are a {type(value).__name__} with "
+                f"{len(axis_labels)} axes. Pass an array, or labels for every dim."
+            )
+    else:
+        return np.asarray(value)
+
+    positions = []
+    for dim, labels in zip(dims, axis_labels, strict=True):
+        target = _as_index(coords[dim])
+        if labels is None:
+            length = value.sizes[dim]
+            if length != len(target):
+                raise ValueError(
+                    f"The new values for data {name!r} have {length} entries along {dim!r}, but "
+                    f"model.coords[{dim!r}] has {len(target)}. Pass values of that length, or label them."
+                )
+            positions.append(np.arange(len(target)))
+            continue
+        indexer = pd.Index(labels).get_indexer(target)
+        if len(labels) != len(target) or (indexer < 0).any():
+            raise ValueError(
+                f"The new values for data {name!r} label {dim!r} differently from the model's coords for it. Pass "
+                f"labels that match model.coords[{dim!r}], or an array ordered like them."
+            )
+        positions.append(indexer)
+    return np.asarray(value)[np.ix_(*positions)]
+
+
 def _as_sam_variable(value: Any) -> Any:
     if isinstance(value, XTensorVariable):
         value.__class__ = SAMVariable

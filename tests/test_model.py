@@ -1206,15 +1206,73 @@ def test_replace_data_leaves_the_model_and_other_data_unchanged():
     assert tuple(replaced.get_shape("sam")) == (2, 2)
 
 
+def test_replace_data_aligns_labeled_values_with_the_model_coords():
+    reordered = pd.DataFrame([[0.0, 3.0], [4.0, 0.0]], index=["b", "a"], columns=["b", "a"])
+
+    labeled = xr.DataArray(
+        reordered.to_numpy().T, dims=("col", "row"), coords={"col": ["b", "a"], "row": ["b", "a"]}
+    )
+    unlabeled = xr.DataArray(np.array([[0.0, 4.0], [3.0, 0.0]]), dims=("col", "row"))
+
+    from_frame = cm.replace_data(sam_scaled_model(), {"sam": reordered})
+    from_labeled_array = cm.replace_data(sam_scaled_model(), {"sam": labeled})
+    from_unlabeled_array = cm.replace_data(sam_scaled_model(), {"sam": unlabeled})
+
+    np.testing.assert_allclose(from_frame.get("sam").data, [[0.0, 4.0], [3.0, 0.0]])
+    np.testing.assert_allclose(from_labeled_array.get("sam").data, [[0.0, 4.0], [3.0, 0.0]])
+    np.testing.assert_allclose(from_unlabeled_array.get("sam").data, [[0.0, 3.0], [4.0, 0.0]])
+
+
+def test_replace_data_takes_integer_values_as_the_float_data_the_model_was_built_with():
+    model = sam_scaled_model()
+    replaced = cm.replace_data(model, {"sam": np.array([[0, 4], [3, 0]])})
+    x, theta = variable_dict_to_flat_array(
+        {"Y": np.array([2.0, 3.0]), "A": np.array([1.0, 1.0])}, model.variables, model.parameters
+    )
+
+    assert replaced.get("sam").data.dtype == np.float64
+    np.testing.assert_allclose(
+        replaced.compile(functions_to_compile=["root"]).f_system(x, theta), [-2.0, 0.0]
+    )
+
+
+def test_an_equation_on_another_models_data_is_rejected():
+    model = sam_scaled_model()
+    replaced = cm.replace_data(model, {"sam": np.ones((2, 2))})
+
+    with (
+        replaced,
+        pytest.raises(ValueError, match="uses inputs that are not objects of this model"),
+    ):
+        cm.Equation("Old income", cm.Variable("z"), model["sam"].sum())
+
+
 @pytest.mark.parametrize(
     "data, message",
     [
         ({"tau": np.zeros((2, 2))}, "'tau' is not data of the model"),
+        ({"sam": np.zeros((2, 2), dtype=complex)}, "Data 'sam' holds float64 values"),
+        (
+            {"sam": pd.DataFrame(np.zeros((2, 2)), index=["a", "c"], columns=["a", "b"])},
+            "label 'row' differently from the model's coords",
+        ),
         ({"sam": np.zeros((3, 2))}, r"Data 'sam' has shape \(3, 2\)"),
+        (
+            {"sam": xr.DataArray(np.zeros((3, 2)), dims=("row", "col"))},
+            "have 3 entries along 'row'",
+        ),
+        ({"sam": pd.Series([1.0, 2.0], index=["a", "b"])}, "a Series with 1 axes"),
     ],
-    ids=["unknown_name", "wrong_shape"],
+    ids=[
+        "unknown_name",
+        "lossy_dtype",
+        "unknown_labels",
+        "wrong_shape",
+        "unlabeled_wrong_length",
+        "too_few_labeled_axes",
+    ],
 )
-def test_replace_data_rejects_unknown_names_and_wrong_shapes(data, message):
+def test_replace_data_rejects_values_it_cannot_place(data, message):
     with pytest.raises(ValueError, match=message):
         cm.replace_data(sam_scaled_model(), data)
 

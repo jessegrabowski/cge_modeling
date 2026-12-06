@@ -39,6 +39,7 @@ from cge_modeling.base.function_wrappers import (
     wrap_compiled_function_for_scipy,
 )
 from cge_modeling.base.primitives import Data, Deterministic, Parameter, Variable
+from cge_modeling.base.sam_variable import values_in_coords
 from cge_modeling.base.utilities import (
     _replace_dim_marker_with_dim_name,
     create_final_param_dict,
@@ -85,6 +86,16 @@ _log = logging.getLogger(__name__)
 def _holds_value(tensor: Any) -> bool:
     """Return whether a data tensor holds values, as opposed to being declared without them."""
     return isinstance(tensor, TensorConstant)
+
+
+def _replacement_value(name: str, value: Any, dtype: str) -> np.ndarray:
+    """Return ``value`` as the dtype the model built the datum ``name`` with, refusing a cast to another kind."""
+    value = np.asarray(value)
+    if not np.can_cast(value.dtype, dtype, casting="same_kind"):
+        raise ValueError(
+            f"Data {name!r} holds {dtype} values, but the new values have dtype {value.dtype}. Pass {dtype} values."
+        )
+    return value.astype(dtype)
 
 
 def _data_value(tensor: Any) -> np.ndarray | None:
@@ -371,7 +382,13 @@ class CGEModel:
         for datum in self.data:
             xtensor = self._model_objects[datum.name]
             tensor = xtensor.owner.inputs[0]
-            value = data[datum.name] if datum.name in data else _data_value(tensor)
+            if datum.name in data:
+                aligned = values_in_coords(
+                    datum.name, data[datum.name], dims=datum.dims, coords=self.coords
+                )
+                value = _replacement_value(datum.name, aligned, dtype=tensor.dtype)
+            else:
+                value = _data_value(tensor)
             cloned_datum = clone._register_data(
                 name=datum.name,
                 value=value,
@@ -609,6 +626,8 @@ class CGEModel:
                     f"{shape}."
                 )
             tensor = pt.constant(value, name=name)
+        # Data are constants, which no graph input check sees, so the tag lets other models recognize them as data.
+        tensor.tag.model_data = True
         xtensor = xtensor_from_tensor(tensor, dims=normalized_dims, name=name)
         xtensor.__class__ = ModelObjectVariable
 
@@ -647,17 +666,20 @@ class CGEModel:
 
         model_tensors = {obj.owner.inputs[0] for obj in self._model_objects.values()}
         inputs = list(explicit_graph_inputs([expression]))
-        shared_inputs = [
+        implicit_inputs = [
             variable
             for variable in graph_inputs([expression])
-            if isinstance(variable, SharedVariable)
+            if isinstance(variable, SharedVariable) or getattr(variable.tag, "model_data", False)
         ]
         foreign_inputs = [
-            variable for variable in [*inputs, *shared_inputs] if variable not in model_tensors
+            variable
+            for variable in dict.fromkeys([*inputs, *implicit_inputs])
+            if variable not in model_tensors
         ]
         if foreign_inputs:
             raise ValueError(
-                f"{label} uses inputs that are not objects of this model: {foreign_inputs}."
+                f"{label} uses inputs that are not objects of this model: {foreign_inputs}. Build it from this "
+                "model's objects, retrieved with model[name]."
             )
 
     def _register_deterministic(
