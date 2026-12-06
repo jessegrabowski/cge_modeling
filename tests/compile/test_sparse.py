@@ -144,7 +144,7 @@ def test_reverse_mode_system_and_path_tangent_match_the_dense_ones_for_matrix_an
     ids=["model_1", "model_2", "model_3", "model_4", "model_5"],
 )
 def test_sparse_jacobian_matches_the_dense_jacobian(build, calibrated_values):
-    dense = build().compile(functions_to_compile=["root"])
+    dense = build().compile(functions_to_compile=["root"], use_sparse_matrices=False)
     sparse = build().compile(functions_to_compile=["root"], use_sparse_matrices=True)
     x, theta = variable_dict_to_flat_array(calibrated_values(), dense.variables, dense.parameters)
     x = x * np.random.default_rng(0).uniform(0.9, 1.1, size=x.shape)
@@ -165,7 +165,7 @@ def test_sparse_jacobian_matches_the_dense_jacobian(build, calibrated_values):
     ids=["model_1", "model_2"],
 )
 def test_sparse_simulation_matches_the_dense_simulation(model_id, build, calibrated_values):
-    dense = load_and_cache_model(model_id)
+    dense = load_and_cache_model(model_id, use_sparse_matrices=False)
     sparse = build().compile(functions_to_compile=["root", "path"], use_sparse_matrices=True)
     initial_state = calibrated_values()
     shock = {"L_s": 0.1}

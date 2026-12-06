@@ -45,7 +45,12 @@ def numeric_jacobian(function, x, *args):
     ids=["simple_model", "3-goods simple"],
 )
 def test_model_gradients(model_id, calibrate_model, data):
-    mod = load_and_cache_model(model_id, mode="FAST_RUN", functions_to_compile=("root", "minimize"))
+    mod = load_and_cache_model(
+        model_id,
+        mode="FAST_RUN",
+        functions_to_compile=("root", "minimize"),
+        use_sparse_matrices=False,
+    )
     x, theta = variable_dict_to_flat_array(calibrate_model(**data), mod.variables, mod.parameters)
     rng = np.random.default_rng(0)
     x = x * rng.uniform(0.9, 1.1, size=x.shape)
@@ -119,10 +124,13 @@ def test_jax_mode_agrees_with_default_mode(
 ):
     pytest.importorskip("jax")
     model_default = load_and_cache_model(
-        model_id=model_id, functions_to_compile=functions_to_compile
+        model_id=model_id, functions_to_compile=functions_to_compile, use_sparse_matrices=False
     )
     model_jax = load_and_cache_model(
-        model_id=model_id, mode="JAX", functions_to_compile=functions_to_compile
+        model_id=model_id,
+        mode="JAX",
+        functions_to_compile=functions_to_compile,
+        use_sparse_matrices=False,
     )
 
     def solver_agreement_checks(results: list, names: list):
@@ -234,7 +242,7 @@ def test_judge_equilibrium_keeps_the_message_when_it_agrees_with_the_solver():
 
 
 def test_root_reports_failure_when_it_stops_short_of_equilibrium():
-    model = load_and_cache_model(model_id=1, functions_to_compile="root")
+    model = load_and_cache_model(model_id=1, functions_to_compile="root", use_sparse_matrices=False)
     calibrated_data = calibrate_model_1(**model_1_data)
     shocked_data = {**calibrated_data, "L_s": calibrated_data["L_s"] * 1.5}
     _, theta_final = variable_dict_to_flat_array(shocked_data, model.variables, model.parameters)
@@ -247,8 +255,10 @@ def test_root_reports_failure_when_it_stops_short_of_equilibrium():
 
 
 def test_scan_path_matches_python_loop_path():
-    scan_model = load_and_cache_model(1, functions_to_compile=("path",), use_scan_path=True)
-    loop_model = load_and_cache_model(1, functions_to_compile=("path",))
+    scan_model = load_and_cache_model(
+        1, functions_to_compile=("path",), use_scan_path=True, use_sparse_matrices=False
+    )
+    loop_model = load_and_cache_model(1, functions_to_compile=("path",), use_sparse_matrices=False)
     calibrated_data = calibrate_model_1(**model_1_data)
     _, theta_final = variable_dict_to_flat_array(
         {**calibrated_data, "L_s": 10_000}, scan_model.variables, scan_model.parameters
@@ -266,7 +276,9 @@ def test_scan_path_matches_python_loop_path():
 
 
 def test_simulate_with_scan_path_reports_no_nans(caplog):
-    mod = load_and_cache_model(1, functions_to_compile=("path", "root"), use_scan_path=True)
+    mod = load_and_cache_model(
+        1, functions_to_compile=("path", "root"), use_scan_path=True, use_sparse_matrices=False
+    )
     initial_state = calibrate_model_1(**model_1_data)
 
     with caplog.at_level(logging.WARNING, logger="cge_modeling"):
@@ -295,7 +307,10 @@ def equilibrium_residual_norms(mod, path, steps):
 @pytest.mark.parametrize("use_scan_path", [False, True], ids=["loop", "scan"])
 def test_solve_every_puts_the_path_back_on_the_equilibrium_at_each_checkpoint(use_scan_path):
     mod = load_and_cache_model(
-        1, functions_to_compile=("path", "root"), use_scan_path=use_scan_path
+        1,
+        functions_to_compile=("path", "root"),
+        use_scan_path=use_scan_path,
+        use_sparse_matrices=False,
     )
     initial_state = calibrate_model_1(**model_1_data)
     scenario = {"final_delta_pct": {"L_s": 3.0}, "n_path_steps": 40, "use_optimizer": False}
@@ -812,7 +827,10 @@ def test_compile_builds_only_the_requested_solver_functions(
     functions_to_compile, expected_compiled_list
 ):
     model = load_and_cache_model(
-        model_id=1, mode="FAST_RUN", functions_to_compile=functions_to_compile
+        model_id=1,
+        mode="FAST_RUN",
+        functions_to_compile=functions_to_compile,
+        use_sparse_matrices=False,
     )
 
     if expected_compiled_list:
@@ -839,7 +857,9 @@ def check_function_signature(func, expected_input_names):
 
 
 def test_compiled_functions_take_packed_inputs():
-    model = load_and_cache_model(model_id=1, mode="FAST_RUN", functions_to_compile="all")
+    model = load_and_cache_model(
+        model_id=1, mode="FAST_RUN", functions_to_compile="all", use_sparse_matrices=False
+    )
 
     for func in [model.f_system, model.f_jac, model.f_resid, model.f_grad, model.f_hess]:
         check_function_signature(func, ["x", "theta"])
@@ -848,8 +868,12 @@ def test_compiled_functions_take_packed_inputs():
 
 
 def test_vectorized_and_scanned_jacobians_agree():
-    vectorized = load_and_cache_model(model_id=1, functions_to_compile="all")
-    scanned = load_and_cache_model(model_id=1, functions_to_compile="all", vectorize_jacobian=False)
+    vectorized = load_and_cache_model(
+        model_id=1, functions_to_compile="all", use_sparse_matrices=False
+    )
+    scanned = load_and_cache_model(
+        model_id=1, functions_to_compile="all", vectorize_jacobian=False, use_sparse_matrices=False
+    )
     x, theta = variable_dict_to_flat_array(
         calibrate_model_1(**model_1_data), vectorized.variables, vectorized.parameters
     )
@@ -892,6 +916,7 @@ def test_simulate_compiles_only_the_functions_it_uses():
         final_delta_pct={"L_s": 0.1},
         use_path_approximation=False,
         progressbar=False,
+        compile_kwargs={"use_sparse_matrices": False},
     )
 
     assert model._compiled == ["root"]
@@ -901,7 +926,9 @@ def test_simulate_compiles_only_the_functions_it_uses():
 
 
 def test_root_step_statistics_report_the_residual_norm_and_the_merit_gradient():
-    model = load_and_cache_model(model_id=1, mode="FAST_RUN", functions_to_compile="all")
+    model = load_and_cache_model(
+        model_id=1, mode="FAST_RUN", functions_to_compile="all", use_sparse_matrices=False
+    )
     x, theta = variable_dict_to_flat_array(
         calibrate_model_1(**model_1_data), model.variables, model.parameters
     )
@@ -918,7 +945,9 @@ def test_root_step_statistics_report_the_residual_norm_and_the_merit_gradient():
 
 
 def test_root_step_statistics_from_a_sparse_jacobian_match_the_dense_ones():
-    dense = load_and_cache_model(model_id=1, mode="FAST_RUN", functions_to_compile="all")
+    dense = load_and_cache_model(
+        model_id=1, mode="FAST_RUN", functions_to_compile="all", use_sparse_matrices=False
+    )
     sparse = build_model_1().compile(functions_to_compile=["root"], use_sparse_matrices=True)
     x, theta = variable_dict_to_flat_array(
         calibrate_model_1(**model_1_data), dense.variables, dense.parameters

@@ -1090,6 +1090,7 @@ def test_a_simulation_leaves_the_compiled_system_without_pins():
         use_path_approximation=False,
         progressbar=False,
         verbose=False,
+        compile_kwargs={"use_sparse_matrices": False},
     )
     x, theta = variable_dict_to_flat_array(
         {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 99.0]), "c": np.array([2.0, 3.0])},
