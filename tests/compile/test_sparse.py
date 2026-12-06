@@ -292,3 +292,43 @@ def test_sparse_root_rejects_any_scipy_method(method):
             method=method,
             progressbar=False,
         )
+
+
+def test_sparse_root_takes_the_scipy_xtol_option_as_its_step_tolerance():
+    model = build_model_1().compile(functions_to_compile=["root"], use_sparse_matrices=True)
+    initial_state = calibrate_model_1(**model_1_data)
+
+    with pytest.warns(UserWarning, match="Optimizer did not converge"):
+        result = model.simulate(
+            initial_state,
+            final_delta_pct={"L_s": 0.5},
+            use_path_approximation=False,
+            options={"xtol": 1e3},
+            progressbar=False,
+            verbose=False,
+        )
+
+    assert result["optimizer_result"].nit == 1
+    assert not result["optimizer_result"].converged
+
+
+@pytest.mark.parametrize(
+    "root_kwargs, message",
+    [
+        ({"options": {"maxfev": 2}}, "'maxfev' has no sparse_root equivalent"),
+        ({"x_tol": 1e-12, "options": {"xtol": 1e3}}, "Pass x_tol alone"),
+    ],
+    ids=["no_equivalent", "xtol_alongside_x_tol"],
+)
+def test_sparse_root_rejects_scipy_options_it_cannot_honor(root_kwargs, message):
+    model = build_model_1().compile(functions_to_compile=["root"], use_sparse_matrices=True)
+    initial_state = calibrate_model_1(**model_1_data)
+
+    with pytest.raises(ValueError, match=message):
+        model.simulate(
+            initial_state,
+            final_delta_pct={"L_s": 0.1},
+            use_path_approximation=False,
+            progressbar=False,
+            **root_kwargs,
+        )
