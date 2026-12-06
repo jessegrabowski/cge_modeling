@@ -131,8 +131,10 @@ def freeze_data(model: CGEModel, *, var_names: str | Sequence[str] | None = None
 
     The compiler folds constants, so expressions that only read data are computed once, and a mask that is the same
     everywhere drops the branch it excludes. A model with unfrozen data compiles its own functions, because its data
-    can change, while frozen models with the same data reuse each other's compiled functions. Frozen data cannot be
-    changed with ``set_value``, and data declared on the copy afterward are not frozen.
+    can change, while frozen models with the same data reuse each other's compiled functions. The exception is frozen
+    data that leave an unknown no equation determines, such as the price of an absent good: the model then compiles
+    its own functions, which hold that unknown fixed during :meth:`~cge_modeling.base.cge.CGEModel.simulate`. Frozen
+    data cannot be changed with ``set_value``, and data declared on the copy afterward are not frozen.
 
     Parameters
     ----------

@@ -954,8 +954,9 @@ def absent_price_model():
     ],
     ids=["root", "minimize", "path"],
 )
-def test_a_simulation_pins_a_price_that_no_equation_determines(solver):
-    model = absent_price_model()
+@pytest.mark.parametrize("freeze", [False, True], ids=["shared", "frozen"])
+def test_a_simulation_pins_a_price_that_no_equation_determines(solver, freeze):
+    model = cm.freeze_data(absent_price_model()) if freeze else absent_price_model()
     state = {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])}
 
     result = model.simulate(
@@ -1019,7 +1020,8 @@ def test_a_simulation_pins_a_price_between_checkpoints():
     [{"use_path_approximation": False}, {"use_optimizer": False, "n_path_steps": 20}],
     ids=["root", "path"],
 )
-def test_a_sparse_simulation_pins_a_price_its_replaced_equation_does_not_contain(solver):
+@pytest.mark.parametrize("freeze", [False, True], ids=["shared", "frozen"])
+def test_a_sparse_simulation_pins_a_price_its_replaced_equation_does_not_contain(solver, freeze):
     purchases = pd.DataFrame(
         [[3.0], [0.0]],
         index=pd.Index(["a", "b"], name="i"),
@@ -1033,6 +1035,7 @@ def test_a_sparse_simulation_pins_a_price_its_replaced_equation_does_not_contain
         cm.Equation("Supply of <dim:i>", x, c)
         cm.Equation("Budget", pxm.where(active, p * x, 0.0).sum("i"), 1.0)
         cm.Equation("Total", x.sum("i"), c.sum("i"))
+    model = cm.freeze_data(model) if freeze else model
     model.compile(functions_to_compile=["root", "path"], use_sparse_matrices=True)
     state = {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])}
 
@@ -1129,13 +1132,15 @@ def test_a_simulation_warns_when_the_shock_breaks_a_replaced_equation():
         )
 
 
-def test_a_model_without_shared_data_compiles_no_pins():
+def test_a_model_whose_data_free_no_unknown_compiles_no_pins():
     with CGEModel() as plain:
         y = cm.Variable("y")
         a = cm.Parameter("a")
         cm.Equation("Scale", y, 2 * a)
+    all_present = absent_price_model()
+    all_present.get("sam").set_value(np.array([[3.0], [2.0]]))
 
-    for model in [cm.freeze_data(absent_price_model()), plain]:
+    for model in [cm.freeze_data(all_present), plain]:
         model.compile(functions_to_compile=["root"])
         assert model._equation_pins is None
 
@@ -1277,6 +1282,13 @@ def test_frozen_models_reuse_compiled_functions_and_models_with_data_compile_the
     assert with_data.misses == 2 * cold.misses
     assert frozen_again.misses == frozen.misses
     assert frozen_again.hits - frozen.hits == frozen.misses - with_data.misses
+
+
+def test_frozen_models_whose_data_free_an_unknown_compile_their_own_functions():
+    first = cm.freeze_data(absent_price_model()).compile(functions_to_compile=["root"])
+    second = cm.freeze_data(absent_price_model()).compile(functions_to_compile=["root"])
+
+    assert first.f_system is not second.f_system
 
 
 def test_multiindex_level_names_are_prefixed_and_reserved():

@@ -794,7 +794,7 @@ class CGEModel:
         compile_list = list(_parse_compile_kwarg(functions_to_compile) or [])
 
         compile_mode = _compile_mode(mode)
-        self._create_equation_pins()
+        self._create_equation_pins(mode=compile_mode)
 
         (
             self.f_system,
@@ -828,22 +828,32 @@ class CGEModel:
 
         return self
 
-    def _create_equation_pins(self) -> None:
+    def _create_equation_pins(self, mode: Mode) -> None:
         """
-        Create the shared state that replaces equations with pins on unknowns, for models whose data can change.
+        Create the shared state that replaces equations with pins on unknowns, for models whose data can free one.
 
-        Only data can zero an equation's dependence on an unknown. A model without shared data never needs a pin that
-        changes after compiling, so it compiles its system unchanged and frozen models keep sharing compiled functions.
-        A model keeps its pins across compiles, so compiling the same graph again hits the compile cache.
+        Only data can zero an equation's dependence on an unknown. Shared data can change after compiling, so a model
+        with shared data always gets pins. Frozen data fix the sparsity pattern, so a model whose data are all frozen
+        gets pins only when that pattern leaves an unknown undetermined, and other frozen models keep sharing compiled
+        functions. A model keeps its pins across compiles, so compiling the same graph again hits the compile cache.
         """
-        if not self._has_shared_data():
-            self._equation_pins = None
-            return
+        # The compile modules import this module.
+        from cge_modeling.compile.pytensor import compile_data_pattern_function
+
         if (
             self._equation_pins is not None
             and self._equation_pins[0].get_value().size == self.n_equations
         ):
             return
+
+        needs_pins = self._has_shared_data()
+        if not needs_pins and self.data_names:
+            self.f_pattern = compile_data_pattern_function(self, mode=mode)
+            needs_pins = self._pattern_leaves_unknowns_free(self.f_pattern)
+        if not needs_pins:
+            self._equation_pins = None
+            return
+
         self._equation_pins = (
             shared(np.zeros(self.n_equations, dtype=bool), name="pinned_equations"),
             shared(np.zeros(self.n_equations, dtype="int64"), name="pinned_unknowns"),
@@ -852,6 +862,15 @@ class CGEModel:
 
     def _has_shared_data(self) -> bool:
         return any(isinstance(self.get(name), SharedVariable) for name in self.data_names)
+
+    def _pattern_leaves_unknowns_free(self, f_pattern: Callable[..., Any]) -> bool:
+        # cge_modeling.tools.calibration imports this module.
+        from cge_modeling.tools.calibration import solve_order
+
+        # The pattern treats variable and parameter values as unknown, so any point gives the same pattern.
+        pattern = f_pattern(np.ones(self.n_variables), np.ones(self.n_parameters))
+        _, equations, _ = solve_order(np.asarray(pattern, dtype=bool))
+        return bool(equations.size)
 
     def _free_unknowns(
         self, x: np.ndarray, theta: np.ndarray, atol: float
@@ -871,7 +890,7 @@ class CGEModel:
         Returns
         -------
         equations : ndarray of int
-            Positions of the equations to replace, empty for a model without shared data.
+            Positions of the equations to replace, empty for a model compiled without pins.
         unknowns : ndarray of int
             Position in ``x`` of the unknown each replaced equation pins.
         """
