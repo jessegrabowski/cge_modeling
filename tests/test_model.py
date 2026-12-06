@@ -1020,7 +1020,8 @@ def test_a_simulation_pins_a_price_between_checkpoints():
     [{"use_path_approximation": False}, {"use_optimizer": False, "n_path_steps": 20}],
     ids=["root", "path"],
 )
-def test_a_sparse_simulation_pins_a_price_its_replaced_equation_does_not_contain(solver):
+@pytest.mark.parametrize("freeze", [False, True], ids=["shared", "frozen"])
+def test_a_sparse_simulation_pins_a_price_its_replaced_equation_does_not_contain(solver, freeze):
     purchases = pd.DataFrame(
         [[3.0], [0.0]],
         index=pd.Index(["a", "b"], name="i"),
@@ -1034,6 +1035,7 @@ def test_a_sparse_simulation_pins_a_price_its_replaced_equation_does_not_contain
         cm.Equation("Supply of <dim:i>", x, c)
         cm.Equation("Budget", pxm.where(active, p * x, 0.0).sum("i"), 1.0)
         cm.Equation("Total", x.sum("i"), c.sum("i"))
+    model = cm.freeze_data(model) if freeze else model
     model.compile(functions_to_compile=["root", "path"], use_sparse_matrices=True)
     state = {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])}
 
