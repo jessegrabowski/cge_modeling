@@ -41,7 +41,11 @@ def prod_to_no_zero_prod(fgraph, node):
 
 def rewrite_pregrad(graph: pt.TensorVariable) -> pt.TensorVariable:
     """Return ``graph`` with the canonicalize and stabilize rewrites applied, which are safe before differentiating."""
-    return cast(pt.TensorVariable, rewrite_graph(graph, include=("canonicalize", "stabilize")))
+    # local_view_op strips gradient ops such as disconnected_grad, which would change the gradient they define.
+    return cast(
+        pt.TensorVariable,
+        rewrite_graph(graph, include=("canonicalize", "stabilize"), exclude=("local_view_op",)),
+    )
 
 
 def flatten_equations(eqs: Sequence[pt.TensorLike]) -> pt.TensorVariable:

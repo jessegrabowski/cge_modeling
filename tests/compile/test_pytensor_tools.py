@@ -3,7 +3,13 @@ import pytensor
 import pytensor.tensor as pt
 import pytest
 
-from cge_modeling.compile.pytensor_tools import compile_with_packed_inputs, pushforward
+from pytensor.gradient import disconnected_grad
+
+from cge_modeling.compile.pytensor_tools import (
+    compile_with_packed_inputs,
+    make_jacobian,
+    pushforward,
+)
 
 
 @pytest.mark.parametrize("axis", [None, 0, 1])
@@ -63,3 +69,14 @@ def test_pushforward_matches_the_jacobian_when_inputs_share_a_cotangent(build_ou
 
     for computed, reference in zip(values[: len(outputs)], values[len(outputs) :], strict=True):
         np.testing.assert_allclose(computed, reference)
+
+
+def test_make_jacobian_keeps_the_gradient_a_disconnected_grad_defines():
+    x = pt.vector("x", shape=(2,))
+    system = pt.stack([x[0] ** 2, x[1] - disconnected_grad(x[1])])
+
+    jacobian = pytensor.function([x], make_jacobian(system, [x], vectorize=True))(
+        np.array([3.0, 5.0])
+    )
+
+    np.testing.assert_allclose(jacobian, [[6.0, 0.0], [0.0, 1.0]])
