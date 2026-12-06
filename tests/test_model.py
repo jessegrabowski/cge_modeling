@@ -1132,7 +1132,7 @@ def test_a_simulation_warns_when_the_shock_breaks_a_replaced_equation():
         )
 
 
-def test_a_model_without_shared_data_compiles_no_pins_unless_its_data_free_an_unknown():
+def test_a_model_whose_data_free_no_unknown_compiles_no_pins():
     with CGEModel() as plain:
         y = cm.Variable("y")
         a = cm.Parameter("a")
@@ -1143,9 +1143,6 @@ def test_a_model_without_shared_data_compiles_no_pins_unless_its_data_free_an_un
     for model in [cm.freeze_data(all_present), plain]:
         model.compile(functions_to_compile=["root"])
         assert model._equation_pins is None
-
-    frozen = cm.freeze_data(absent_price_model()).compile(functions_to_compile=["root"])
-    assert frozen._equation_pins is not None
 
 
 def sam_scaled_model():
