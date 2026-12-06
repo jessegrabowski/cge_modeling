@@ -238,7 +238,7 @@ def compile_pytensor_cge_functions(
     sparse_solver: SparseSolver,
     mode: str | None = None,
     use_scan_path: bool = False,
-    use_sparse_matrices: bool = False,
+    use_sparse_matrices: bool = True,
 ) -> tuple[Callable[..., Any] | None, ...]:
     if step_method not in STEP_FUNCTIONS:
         raise ValueError(

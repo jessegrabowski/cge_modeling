@@ -747,7 +747,7 @@ class CGEModel:
         functions_to_compile: CompiledFunctions | Sequence[CompiledFunctions] | None = "all",
         step_method: StepMethod = DEFAULT_STEP_METHOD,
         use_scan_path: bool = False,
-        use_sparse_matrices: bool = False,
+        use_sparse_matrices: bool = True,
         sparse_solver: SparseSolver = "superlu",
         vectorize_jacobian: bool = True,
     ) -> "CGEModel":
@@ -769,7 +769,7 @@ class CGEModel:
         use_scan_path : bool, optional
             Build the path as a single scan graph. Default is False.
         use_sparse_matrices : bool, optional
-            Build the Jacobian as a sparse matrix and find roots with ``sparse_root``. Default is False.
+            Build the Jacobian as a sparse matrix and find roots with ``sparse_root``. Default is True.
         sparse_solver : {"superlu", "umfpack"}, optional
             Direct solver for the sparse linear systems of the path and of ``sparse_root``'s default Newton
             direction. ``"superlu"`` ships with SciPy. ``"umfpack"`` needs the optional ``scikit-umfpack`` package
