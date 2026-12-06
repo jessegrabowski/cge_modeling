@@ -6,6 +6,9 @@ import pytensor.tensor as pt
 import pytest
 import scipy.sparse as sp
 
+import cge_modeling as cm
+import cge_modeling.solvers.sparse_root.direction as direction_module
+
 from cge_modeling.base.utilities import variable_dict_to_flat_array
 from cge_modeling.compile.sparse import (
     SparseJacobianLayout,
@@ -123,7 +126,7 @@ def test_compressed_system_and_path_tangent_match_the_dense_ones_for_matrix_and_
         compressed=compressed,
         layout=layout,
         bound_inputs=bound_inputs,
-        linear_solver=sparse_linear_solver("superlu"),
+        linear_solver=sparse_linear_solver(cm.SuperLU()),
     )(x, theta, theta_step)
 
     np.testing.assert_allclose(
@@ -201,16 +204,30 @@ def test_sparse_matrices_reject_the_scan_path():
 
 
 @pytest.mark.parametrize(
-    "options, message",
+    "options, error, message",
     [
-        ({"use_sparse_matrices": True, "sparse_solver": "pardiso"}, "Unknown sparse_solver"),
-        ({"use_sparse_matrices": False, "sparse_solver": "pardiso"}, "Unknown sparse_solver"),
-        ({"use_sparse_matrices": False, "sparse_solver": "umfpack"}, "use_sparse_matrices=True"),
+        ({"use_sparse_matrices": True, "sparse_solver": "umfpack"}, TypeError, "cm.SuperLU"),
+        ({"use_sparse_matrices": False, "sparse_solver": "umfpack"}, TypeError, "cm.SuperLU"),
+        (
+            {"use_sparse_matrices": False, "sparse_solver": cm.UMFPACK()},
+            ValueError,
+            "use_sparse_matrices=True",
+        ),
+        (
+            {"use_sparse_matrices": False, "sparse_solver": cm.SuperLU(permc_spec="NATURAL")},
+            ValueError,
+            "use_sparse_matrices=True",
+        ),
     ],
-    ids=["unknown_solver", "unknown_solver_with_dense_matrices", "umfpack_with_dense_matrices"],
+    ids=[
+        "string_solver",
+        "string_solver_with_dense_matrices",
+        "umfpack_with_dense_matrices",
+        "superlu_options_with_dense_matrices",
+    ],
 )
-def test_compile_rejects_an_invalid_sparse_solver(options, message):
-    with pytest.raises(ValueError, match=message):
+def test_compile_rejects_an_invalid_sparse_solver(options, error, message):
+    with pytest.raises(error, match=message):
         build_model_1().compile(functions_to_compile=["root", "path"], **options)
 
 
@@ -219,7 +236,9 @@ def test_umfpack_without_scikit_umfpack_names_the_install(monkeypatch):
 
     with pytest.raises(ImportError, match="conda install -c conda-forge scikit-umfpack"):
         build_model_1().compile(
-            functions_to_compile=["root", "path"], use_sparse_matrices=True, sparse_solver="umfpack"
+            functions_to_compile=["root", "path"],
+            use_sparse_matrices=True,
+            sparse_solver=cm.UMFPACK(),
         )
 
 
@@ -228,7 +247,7 @@ def test_umfpack_solve_of_a_singular_jacobian_falls_back_to_the_gradient():
     jac = sp.csc_matrix([[1.0, 2.0], [2.0, 4.0]])
     res = np.array([1.0, 2.0])
 
-    proposal = NewtonDirection(linear_solver=sparse_linear_solver("umfpack")).compute(
+    proposal = NewtonDirection(linear_solver=sparse_linear_solver(cm.UMFPACK())).compute(
         np.zeros(2), res, jac
     )
 
@@ -245,7 +264,7 @@ def test_umfpack_solve_matches_a_dense_solve():
     )
     rhs = rng.normal(size=30)
 
-    solution = sparse_linear_solver("umfpack")(matrix.tocsc(), rhs)
+    solution = sparse_linear_solver(cm.UMFPACK())(matrix.tocsc(), rhs)
 
     np.testing.assert_allclose(solution, np.linalg.solve(matrix.toarray(), rhs))
 
@@ -269,7 +288,7 @@ def test_umfpack_analyzes_each_pattern_once_and_factorizes_every_linear_system(m
         functions_to_compile=["root", "path"],
         step_method="rk4",
         use_sparse_matrices=True,
-        sparse_solver="umfpack",
+        sparse_solver=cm.UMFPACK(),
     )
     initial_state = calibrate_model_1(**model_1_data)
 
@@ -290,6 +309,54 @@ def test_umfpack_analyzes_each_pattern_once_and_factorizes_every_linear_system(m
     assert calls == {"symbolic": 2, "numeric": root_calls["numeric"] + 4 * 10}
 
 
+@pytest.mark.parametrize(
+    "sparse_solver, ordering",
+    [(cm.UMFPACK(), "AMD"), (cm.UMFPACK(ordering="metis"), "METIS")],
+    ids=["default", "metis"],
+)
+def test_umfpack_options_choose_the_ordering_of_the_symbolic_analysis(sparse_solver, ordering):
+    umfpack = pytest.importorskip("scikits.umfpack")
+    matrix = sp.diags([1.0, 4.0, 1.0], offsets=[-1, 0, 1], shape=(50, 50), format="csc")
+    rhs = np.arange(1.0, 51.0)
+    solve = sparse_linear_solver(sparse_solver)
+
+    np.testing.assert_allclose(solve(matrix, rhs), np.linalg.solve(matrix.toarray(), rhs))
+    assert solve.context.info[umfpack.UMFPACK_ORDERING_USED] == getattr(
+        umfpack, f"UMFPACK_ORDERING_{ordering}"
+    )
+
+
+def test_superlu_options_choose_the_column_ordering(monkeypatch):
+    orderings = []
+    spsolve = direction_module.spsolve
+
+    def recording_spsolve(matrix, rhs, **kwargs):
+        orderings.append(kwargs["permc_spec"])
+        return spsolve(matrix, rhs, **kwargs)
+
+    monkeypatch.setattr(direction_module, "spsolve", recording_spsolve)
+    matrix = sp.diags([1.0, 4.0, 1.0], offsets=[-1, 0, 1], shape=(5, 5), format="csc")
+    rhs = np.arange(1.0, 6.0)
+
+    solution = sparse_linear_solver(cm.SuperLU(permc_spec="NATURAL"))(matrix, rhs)
+
+    np.testing.assert_allclose(solution, np.linalg.solve(matrix.toarray(), rhs))
+    assert orderings == ["NATURAL"]
+
+
+@pytest.mark.parametrize(
+    "build, message",
+    [
+        (lambda: cm.UMFPACK(ordering="colamd"), "Unknown UMFPACK ordering 'colamd'"),
+        (lambda: cm.SuperLU(permc_spec="metis"), "Unknown SuperLU permc_spec 'metis'"),
+    ],
+    ids=["umfpack", "superlu"],
+)
+def test_solver_options_reject_an_unknown_ordering(build, message):
+    with pytest.raises(ValueError, match=message):
+        build()
+
+
 def test_umfpack_solver_analyzes_again_only_when_the_pattern_changes(monkeypatch):
     umfpack = pytest.importorskip("scikits.umfpack")
     symbolic = umfpack.UmfpackContext.symbolic
@@ -300,7 +367,7 @@ def test_umfpack_solver_analyzes_again_only_when_the_pattern_changes(monkeypatch
         return symbolic(self, matrix)
 
     monkeypatch.setattr(umfpack.UmfpackContext, "symbolic", counting_symbolic)
-    solve = sparse_linear_solver("umfpack")
+    solve = sparse_linear_solver(cm.UMFPACK())
     tridiagonal = sp.diags([1.0, 4.0, 1.0], offsets=[-1, 0, 1], shape=(5, 5), format="csc")
     rhs = np.arange(1.0, 6.0)
 

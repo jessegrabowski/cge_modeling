@@ -23,9 +23,9 @@ from cge_modeling.solvers.sparse_root.base import DEFAULT_TOL, check_step_conver
 LinearSolver = Callable[[sp.spmatrix, np.ndarray], np.ndarray]
 
 
-def superlu_solve(matrix: sp.spmatrix, rhs: np.ndarray) -> np.ndarray:
-    """Solve ``matrix @ x = rhs`` with SuperLU, even when UMFPACK is installed."""
-    return np.asarray(spsolve(matrix, rhs, use_umfpack=False))
+def superlu_solve(matrix: sp.spmatrix, rhs: np.ndarray, permc_spec: str = "COLAMD") -> np.ndarray:
+    """Solve ``matrix @ x = rhs`` with SuperLU in the column ordering ``permc_spec``, even when UMFPACK is installed."""
+    return np.asarray(spsolve(matrix, rhs, permc_spec=permc_spec, use_umfpack=False))
 
 
 _KRYLOV_METHODS = {

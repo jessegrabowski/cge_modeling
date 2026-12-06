@@ -15,7 +15,7 @@ from pytensor.graph.replace import graph_replace
 
 from cge_modeling import CGEModel
 from cge_modeling.compile.cache import compile_pytensor_function
-from cge_modeling.compile.constants import CompiledFunctions, SparseSolver, StepMethod
+from cge_modeling.compile.constants import CompiledFunctions, StepMethod
 from cge_modeling.compile.path import (
     STEP_FUNCTIONS,
     follow_path_with_python_loop,
@@ -30,6 +30,8 @@ from cge_modeling.compile.pytensor_tools import (
 )
 from cge_modeling.compile.sparse import (
     SparseJacobianLayout,
+    SparseSolver,
+    SuperLU,
     compile_sparse_path_tangent,
     compile_sparse_system_and_jacobian,
     compressed_jacobian,
@@ -326,7 +328,7 @@ def compile_pytensor_cge_functions(
             f"Unknown step_method {step_method!r}. Use one of {sorted(STEP_FUNCTIONS)}."
         )
     linear_solver = sparse_linear_solver(sparse_solver)
-    if sparse_solver != "superlu" and not use_sparse_matrices:
+    if sparse_solver != SuperLU() and not use_sparse_matrices:
         raise ValueError(
             f"sparse_solver={sparse_solver!r} only applies to sparse Jacobians; set use_sparse_matrices=True."
         )

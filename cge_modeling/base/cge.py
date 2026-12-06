@@ -60,11 +60,10 @@ from cge_modeling.base.utilities import (
 from cge_modeling.compile.constants import (
     DEFAULT_STEP_METHOD,
     CompiledFunctions,
-    SparseSolver,
     StepMethod,
 )
 from cge_modeling.compile.deterministics import compile_batched_deterministics
-from cge_modeling.compile.sparse import sparse_linear_solver
+from cge_modeling.compile.sparse import SparseSolver, SuperLU, sparse_linear_solver
 from cge_modeling.solvers.sparse_root import default_root_solver, sparse_root
 from cge_modeling.tools.latex import equation_to_latex
 from cge_modeling.tools.output_tools import (
@@ -763,7 +762,7 @@ class CGEModel:
         step_method: StepMethod = DEFAULT_STEP_METHOD,
         use_scan_path: bool = False,
         use_sparse_matrices: bool = True,
-        sparse_solver: SparseSolver = "superlu",
+        sparse_solver: SparseSolver = SuperLU(),
         vectorize_jacobian: bool = True,
     ) -> "CGEModel":
         """
@@ -785,11 +784,12 @@ class CGEModel:
             Build the path as a single scan graph. Default is False.
         use_sparse_matrices : bool, optional
             Build the Jacobian as a sparse matrix and find roots with ``sparse_root``. Default is True.
-        sparse_solver : {"superlu", "umfpack"}, optional
+        sparse_solver : SuperLU or UMFPACK, optional
             Direct solver for the sparse linear systems of the path and of ``sparse_root``'s default Newton
-            direction. ``"superlu"`` ships with SciPy. ``"umfpack"`` needs the optional ``scikit-umfpack`` package
-            and usually factors large CGE Jacobians faster, with less fill-in. Only ``"superlu"`` is allowed when
-            ``use_sparse_matrices`` is False. Default is ``"superlu"``.
+            direction, with its options. :class:`~cge_modeling.SuperLU` ships with SciPy.
+            :class:`~cge_modeling.UMFPACK` needs the optional ``scikit-umfpack`` package and usually factors large CGE
+            Jacobians faster, with less fill-in. Only ``SuperLU()`` is allowed when ``use_sparse_matrices`` is False.
+            Default is ``SuperLU()``.
         vectorize_jacobian : bool, optional
             Build the dense Jacobian of the system with one batched backward pass over all equations, instead of a
             scan over them one at a time. The batched pass is several times faster, but holds one copy of every

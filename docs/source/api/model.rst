@@ -23,6 +23,17 @@ Model components
     compute_deterministics
     replace_data
 
+Compile options
+---------------
+
+.. currentmodule:: cge_modeling.compile.sparse
+
+.. autosummary::
+    :toctree: generated/
+
+    SuperLU
+    UMFPACK
+
 Compile cache
 -------------
 

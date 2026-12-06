@@ -2,6 +2,7 @@ import warnings
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal, cast
 
 import numpy as np
@@ -12,13 +13,110 @@ from numba import njit
 from pytensor.compile.mode import Mode
 from pytensor.graph.replace import vectorize_graph
 
-from cge_modeling.compile.constants import SparseSolver
 from cge_modeling.compile.pytensor_tools import (
     compile_with_packed_inputs,
     pullback_vector,
     pushforward,
 )
-from cge_modeling.solvers.sparse_root.direction import LinearSolver, superlu_solve
+from cge_modeling.solvers.sparse_root.direction import (
+    LinearSolver,
+    superlu_solve,
+)
+
+SuperLUOrdering = Literal["COLAMD", "MMD_ATA", "MMD_AT_PLUS_A", "NATURAL"]
+_SUPERLU_ORDERINGS: tuple[SuperLUOrdering, ...] = ("COLAMD", "MMD_ATA", "MMD_AT_PLUS_A", "NATURAL")
+UMFPACKOrdering = Literal["amd", "cholmod", "metis", "metis_guard", "best", "none"]
+_UMFPACK_ORDERINGS: tuple[UMFPACKOrdering, ...] = (
+    "amd",
+    "cholmod",
+    "metis",
+    "metis_guard",
+    "best",
+    "none",
+)
+
+
+@dataclass(frozen=True)
+class SuperLU:
+    """
+    Options for SciPy's SuperLU sparse direct solver, passed to :meth:`~cge_modeling.CGEModel.compile` as
+    ``sparse_solver``.
+
+    Parameters
+    ----------
+    permc_spec : {"COLAMD", "MMD_ATA", "MMD_AT_PLUS_A", "NATURAL"}, optional
+        Column ordering of the factorization, SciPy's ``permc_spec``. The ordering sets how much fill-in, and so how
+        much work, each factorization has. Default is ``"COLAMD"``, SciPy's own default.
+
+    Examples
+    --------
+    Factor the Jacobian of a model with SuperLU's minimum degree ordering on ``A^T A``:
+
+    .. code-block:: python
+
+        import cge_modeling as cm
+
+        with cm.CGEModel(coords={"sector": ["Agriculture", "Industry"]}) as model:
+            Y = cm.Variable("Y", dims="sector", description="Output of each sector")
+            L = cm.Parameter("L", dims="sector", description="Labor employed in each sector")
+            A = cm.Parameter("A", dims="sector", description="Labor productivity of each sector")
+            cm.Equation("Production", Y, A * L)
+
+        model.compile(functions_to_compile="root", sparse_solver=cm.SuperLU(permc_spec="MMD_ATA"))
+    """
+
+    permc_spec: SuperLUOrdering = "COLAMD"
+
+    def __post_init__(self) -> None:
+        if self.permc_spec not in _SUPERLU_ORDERINGS:
+            raise ValueError(
+                f"Unknown SuperLU permc_spec {self.permc_spec!r}. Use one of {list(_SUPERLU_ORDERINGS)}."
+            )
+
+
+@dataclass(frozen=True)
+class UMFPACK:
+    """
+    Options for the UMFPACK sparse direct solver, passed to :meth:`~cge_modeling.CGEModel.compile` as
+    ``sparse_solver``.
+
+    UMFPACK needs the optional ``scikit-umfpack`` package.
+
+    Parameters
+    ----------
+    ordering : {"amd", "cholmod", "metis", "metis_guard", "best", "none"}, optional
+        Fill-reducing ordering of the symbolic analysis, UMFPACK's ``UMFPACK_ORDERING`` control. The ordering sets how
+        much fill-in, and so how much work, each numeric factorization has. The symbolic analysis runs once per
+        compiled model and the numeric factorization runs at every solve, so an ordering that analyzes slowly but fills
+        in less, such as ``"metis"``, can pay off on a large model. Default is ``"amd"``, UMFPACK's own default.
+
+    Examples
+    --------
+    Factor the Jacobian of a model with a METIS ordering:
+
+    .. code-block:: python
+
+        import cge_modeling as cm
+
+        with cm.CGEModel(coords={"sector": ["Agriculture", "Industry"]}) as model:
+            Y = cm.Variable("Y", dims="sector", description="Output of each sector")
+            L = cm.Parameter("L", dims="sector", description="Labor employed in each sector")
+            A = cm.Parameter("A", dims="sector", description="Labor productivity of each sector")
+            cm.Equation("Production", Y, A * L)
+
+        model.compile(functions_to_compile="root", sparse_solver=cm.UMFPACK(ordering="metis"))
+    """
+
+    ordering: UMFPACKOrdering = "amd"
+
+    def __post_init__(self) -> None:
+        if self.ordering not in _UMFPACK_ORDERINGS:
+            raise ValueError(
+                f"Unknown UMFPACK ordering {self.ordering!r}. Use one of {list(_UMFPACK_ORDERINGS)}."
+            )
+
+
+SparseSolver = SuperLU | UMFPACK
 
 
 def sparse_linear_solver(sparse_solver: SparseSolver) -> LinearSolver:
@@ -29,8 +127,8 @@ def sparse_linear_solver(sparse_solver: SparseSolver) -> LinearSolver:
 
     Parameters
     ----------
-    sparse_solver : {"superlu", "umfpack"}
-        The direct solver to use.
+    sparse_solver : SuperLU or UMFPACK
+        The direct solver to use, with its options.
 
     Returns
     -------
@@ -39,25 +137,30 @@ def sparse_linear_solver(sparse_solver: SparseSolver) -> LinearSolver:
         matrix. It keeps the symbolic factorization of the last sparsity pattern it saw and analyzes again only when a
         matrix's pattern differs, so the Jacobians of one compiled model, which share a pattern, are analyzed once.
     """
-    if sparse_solver == "superlu":
-        return superlu_solve
-    if sparse_solver == "umfpack":
-        try:
-            import scikits.umfpack as umfpack
-        except ImportError:
-            raise ImportError(
-                "sparse_solver='umfpack' needs the scikit-umfpack package. Install it with "
-                "`conda install -c conda-forge scikit-umfpack`, or use sparse_solver='superlu'."
-            ) from None
-        return _UmfpackSolver(umfpack)
-    raise ValueError(f"Unknown sparse_solver {sparse_solver!r}. Use 'superlu' or 'umfpack'.")
+    if isinstance(sparse_solver, SuperLU):
+        return partial(superlu_solve, permc_spec=sparse_solver.permc_spec)
+    if not isinstance(sparse_solver, UMFPACK):
+        raise TypeError(
+            f"sparse_solver must be cm.SuperLU(...) or cm.UMFPACK(...), not {sparse_solver!r}."
+        )
+    try:
+        import scikits.umfpack as umfpack
+    except ImportError:
+        raise ImportError(
+            "cm.UMFPACK needs the scikit-umfpack package. Install it with "
+            "`conda install -c conda-forge scikit-umfpack`, or use cm.SuperLU()."
+        ) from None
+    return _UmfpackSolver(
+        umfpack, ordering=getattr(umfpack, f"UMFPACK_ORDERING_{sparse_solver.ordering.upper()}")
+    )
 
 
 class _UmfpackSolver:
     """UMFPACK solve that runs the symbolic factorization again only when a matrix's sparsity pattern changes."""
 
-    def __init__(self, umfpack):
+    def __init__(self, umfpack, ordering: int):
         self.umfpack = umfpack
+        self.ordering = ordering
         self.context = None
         self.indptr: np.ndarray | None = None
         self.indices: np.ndarray | None = None
@@ -75,6 +178,7 @@ class _UmfpackSolver:
                 context = self.umfpack.UmfpackContext(
                     "dl" if csc.indices.dtype == np.int64 else "di"
                 )
+                context.control[self.umfpack.UMFPACK_ORDERING] = self.ordering
                 context.symbolic(csc)
                 self.context = context
                 self.indptr, self.indices = csc.indptr.copy(), csc.indices.copy()
