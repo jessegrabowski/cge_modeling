@@ -184,6 +184,7 @@ def symbolic_path(
     parameters: list[pt.TensorVariable],
     step_method: StepMethod,
     vectorize_jacobian: bool,
+    structure_inputs: Sequence[pt.TensorVariable],
     jacobian: pt.TensorVariable | None = None,
 ) -> tuple[list[pt.TensorVariable], list[pt.TensorVariable]]:
     """
@@ -204,20 +205,25 @@ def symbolic_path(
         How each step moves the variables.
     vectorize_jacobian : bool
         Passed to :func:`path_tangent`.
+    structure_inputs : sequence of TensorVariable
+        Every input of ``system`` besides the variables and parameters, such as its data.
     jacobian : TensorVariable, optional
         The Jacobian of ``system`` with respect to ``variables``, if already built.
 
     Returns
     -------
     inputs : list of TensorVariable
-        The flat initial variables ``x``, the flat initial parameters ``theta``, ``theta_final`` and ``n_steps``.
+        The flat initial variables ``x``, the flat initial parameters ``theta``, ``theta_final``, ``n_steps`` and
+        ``structure_inputs``.
     trajectory : list of TensorVariable
         The path of each variable, then each parameter, with shape ``(n_steps + 1, *shape)``.
     """
     x, theta, theta_step, x_step = path_tangent(
         system, variables, parameters, vectorize_jacobian=vectorize_jacobian, jacobian=jacobian
     )
-    f_tangent = OpFromGraph(inputs=[x, theta, theta_step], outputs=[x_step], inline=True)
+    tangent_op = OpFromGraph(
+        inputs=[x, theta, theta_step, *structure_inputs], outputs=[x_step], inline=True
+    )
     take_step = STEP_FUNCTIONS[step_method]
 
     x0 = x.clone(name="x0")
@@ -225,7 +231,10 @@ def symbolic_path(
     theta_final = theta.clone(name="theta_final")
     n_steps = pt.scalar("n_steps", dtype="int32")
 
-    def step(t, x_previous, theta_previous, theta_initial, theta_final, n_steps):
+    def step(t, x_previous, theta_previous, theta_initial, theta_final, n_steps, *structure):
+        def f_tangent(x, theta, theta_step):
+            return tangent_op(x, theta, theta_step, *structure)
+
         theta_change = theta_final - theta_initial
         x_next = take_step(f_tangent, x_previous, theta_previous, theta_change / n_steps)
         theta_next = theta_initial + theta_change * (t / n_steps)
@@ -235,7 +244,7 @@ def symbolic_path(
         step,
         sequences=[pt.arange(1, n_steps + 1)],
         outputs_info=[x0, theta0],
-        non_sequences=[theta0, theta_final, n_steps],
+        non_sequences=[theta0, theta_final, n_steps, *structure_inputs],
         strict=True,
         return_updates=False,
     )
@@ -246,4 +255,6 @@ def symbolic_path(
     )
     shapes = [obj.type.shape for obj in variables + parameters]
 
-    return [x0, theta0, theta_final, n_steps], split_trajectory(trajectory, shapes)
+    return [x0, theta0, theta_final, n_steps, *structure_inputs], split_trajectory(
+        trajectory, shapes
+    )

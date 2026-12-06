@@ -21,7 +21,7 @@ Model components
     Equation
     Deterministic
     compute_deterministics
-    freeze_data
+    replace_data
 
 Compile cache
 -------------
@@ -32,5 +32,6 @@ Compile cache
     :toctree: generated/
 
     compile_pytensor_function
+    cached_for_graph_and_data
     clear_compile_cache
     compile_cache_info

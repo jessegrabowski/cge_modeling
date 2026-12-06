@@ -7,7 +7,7 @@ from cge_modeling.model import (
     Parameter,
     Variable,
     compute_deterministics,
-    freeze_data,
+    replace_data,
 )
 from cge_modeling.compile.pytensor_tools import prod_to_no_zero_prod
 from cge_modeling.plotting import plot_bar, plot_areas, plot_lines
@@ -59,10 +59,10 @@ __all__ = [
     "cells_forced_to_zero",
     "compute_deterministics",
     "display_info_as_table",
-    "freeze_data",
     "index_by_parameter",
     "linear_constraints",
     "plot_areas",
     "plot_bar",
     "plot_lines",
+    "replace_data",
 ]

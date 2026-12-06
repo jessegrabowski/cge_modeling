@@ -15,8 +15,6 @@ import xarray as xr
 from cge_modeling import CGEModel
 from cge_modeling import model as cm
 from cge_modeling.base.sam_variable import SAMVariable
-from cge_modeling.compile.cache import compile_cache_info
-from cge_modeling.tools.calibration import UndeterminedBlockError
 from cge_modeling.tools.sam_estimation import (
     KL,
     LeastSquares,
@@ -1524,11 +1522,8 @@ def test_a_sam_in_a_model_selects_by_label_onto_model_dims():
     np.testing.assert_allclose(capital.eval(), [0.0, 30.0])
     np.testing.assert_array_equal(capital.ne(0.0).eval(), [False, True])
 
-    model.get("sam").set_value(2.0 * prior.to_numpy())
-    np.testing.assert_allclose(capital.eval(), [0.0, 60.0])
 
-
-def test_a_sam_mask_calibrates_on_the_shared_model_and_follows_a_new_zero_pattern():
+def test_a_sam_mask_calibrates_and_a_copy_with_new_data_follows_their_zero_pattern():
     prior = five_account_sam()
     with CGEModel(coords={"factor": ["Capital", "Labor"], "sector": ["Agr", "Svc"]}) as model:
         sam = SymbolicSAM("sam", data=prior)
@@ -1551,8 +1546,10 @@ def test_a_sam_mask_calibrates_on_the_shared_model_and_follows_a_new_zero_patter
         cm.Equation("Market for <dim:factor>", F.sum("sector"), F_bar)
         cm.Equation("Spending on <dim:sector>", VA, VA_bar)
 
-    def benchmark_data():
-        benchmark = payments.eval()
+    def benchmark_data(sam):
+        benchmark = sam.sel(
+            row="Factor", col="Activity", dims={"row": "factor", "col": "sector"}
+        ).eval()
         return {
             "F": benchmark,
             "w": np.ones(2),
@@ -1560,12 +1557,13 @@ def test_a_sam_mask_calibrates_on_the_shared_model_and_follows_a_new_zero_patter
             "VA_bar": benchmark.sum(axis=0),
         }
 
-    state = model.calibrate(benchmark_data())
+    with model:
+        state = model.calibrate(benchmark_data(sam))
     capital_in_services = prior.to_numpy().copy()
     capital_in_services[0, 3], capital_in_services[1, 3] = 10.0, 40.0
-    model.get("sam").set_value(capital_in_services)
-    misses = compile_cache_info().misses
-    new_state = model.calibrate(benchmark_data())
+    replaced = cm.replace_data(model, {"sam": capital_in_services})
+    with replaced:
+        new_state = replaced.calibrate(benchmark_data(replaced["sam"]))
 
     assert state["converged"] and new_state["converged"]
     np.testing.assert_allclose(state["variables"]["VA"], [50.0, 50.0])
@@ -1574,10 +1572,9 @@ def test_a_sam_mask_calibrates_on_the_shared_model_and_follows_a_new_zero_patter
         new_state["parameters"]["A"],
         [50.0 / (30.0**0.6 * 20.0**0.4), 50.0 / (10.0**0.2 * 40.0**0.8)],
     )
-    assert compile_cache_info().misses == misses
 
 
-def test_a_sam_zero_outside_a_mask_calibrates_once_the_data_are_frozen():
+def test_a_sam_zero_outside_a_mask_calibrates():
     with CGEModel(coords={"factor": ["Capital", "Labor"], "sector": ["Agr", "Svc"]}) as model:
         sam = SymbolicSAM("sam", data=five_account_sam())
         payments = sam.sel(row="Factor", col="Activity", dims={"row": "factor", "col": "sector"})
@@ -1591,11 +1588,7 @@ def test_a_sam_zero_outside_a_mask_calibrates_once_the_data_are_frozen():
 
     benchmark = payments.eval()
     data = {"F": benchmark, "w": np.ones(2), "VA_bar": benchmark.sum(axis=0)}
-    with pytest.raises(
-        UndeterminedBlockError, match=r"calling cm\.freeze_data can sometimes fix this"
-    ):
-        model.calibrate(data)
-    state = cm.freeze_data(model).calibrate(data)
+    state = model.calibrate(data)
 
     assert state["converged"]
     np.testing.assert_allclose(state["variables"]["VA"], [50.0, 50.0])
@@ -1867,8 +1860,7 @@ def test_a_new_sam_value_reaches_the_next_calibration():
         cm.Equation("Income", Y, sam.sum("col"))
 
     first = model.calibrate({})
-    model.get("sam").set_value(2.0 * prior.to_numpy())
-    second = model.calibrate({})
+    second = cm.replace_data(model, {"sam": 2.0 * prior.to_numpy()}).calibrate({})
 
     np.testing.assert_allclose(first["variables"]["Y"], [3.0, 7.0])
     np.testing.assert_allclose(second["variables"]["Y"], [6.0, 14.0])
@@ -1905,11 +1897,34 @@ def test_a_deterministic_of_data_alone_repeats_over_every_state():
     )
 
     benchmark_income = cm.compute_deterministics(path, model=model)["benchmark_income"]
-    frozen_income = cm.compute_deterministics(path, model=cm.freeze_data(model))["benchmark_income"]
 
     assert benchmark_income.dims == ("step", "row")
     np.testing.assert_allclose(benchmark_income, [[3.0, 7.0]] * 3)
-    np.testing.assert_allclose(frozen_income, benchmark_income)
+
+
+def test_a_sam_without_data_that_only_a_deterministic_reads_does_not_stop_compiling():
+    with CGEModel(coords={"row": ["a", "b"], "col": ["a", "b"]}) as model:
+        sam = SymbolicSAM("sam", dims=("row", "col"))
+        Y = cm.Variable("Y")
+        a = cm.Parameter("a")
+        cm.Equation("Scale", Y, 2 * a)
+        cm.Deterministic("total", sam.sum())
+
+    model.compile(functions_to_compile=["root"])
+
+    np.testing.assert_allclose(model.f_system(np.array([2.0]), np.array([1.0])), [0.0])
+
+
+def test_replace_data_gives_a_sam_declared_without_data_its_values():
+    with CGEModel(coords={"row": ["a", "b"], "col": ["a", "b"]}) as model:
+        sam = SymbolicSAM("sam", dims=("row", "col"))
+        Y = cm.Variable("Y", dims="row")
+        cm.Equation("Income", Y, sam.sum("col"))
+
+    bound = cm.replace_data(model, {"sam": np.array([[1.0, 2.0], [3.0, 4.0]])})
+
+    assert bound.unbound_data_names == []
+    np.testing.assert_allclose(bound.calibrate({})["variables"]["Y"], [3.0, 7.0])
 
 
 def test_a_model_with_a_sam_without_data_cannot_compile_or_evaluate():

@@ -8,7 +8,6 @@ import warnings
 
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
 from numbers import Integral
@@ -25,7 +24,7 @@ from better_optimize.utilities import ToggleableProgress
 from cloudpickle import cloudpickle
 from IPython.display import Latex
 from pytensor.compile.mode import Mode, get_mode
-from pytensor.compile.sharedvalue import SharedVariable, shared
+from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.graph.replace import graph_replace
 from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs
 from pytensor.tensor.variable import TensorConstant
@@ -85,16 +84,12 @@ _log = logging.getLogger(__name__)
 
 def _holds_value(tensor: Any) -> bool:
     """Return whether a data tensor holds values, as opposed to being declared without them."""
-    return isinstance(tensor, SharedVariable | TensorConstant)
+    return isinstance(tensor, TensorConstant)
 
 
 def _data_value(tensor: Any) -> np.ndarray | None:
     """Return the value held by a data tensor, or None when the data were declared without values."""
-    if isinstance(tensor, SharedVariable):
-        return tensor.get_value()
-    if isinstance(tensor, TensorConstant):
-        return tensor.data
-    return None
+    return tensor.data if isinstance(tensor, TensorConstant) else None
 
 
 @ft.lru_cache
@@ -229,8 +224,9 @@ class CGEModel:
         self.f_jac: Callable | None = None
         self.f_path: Callable | None = None
         self.f_sparse_system_and_jac: Callable | None = None
-        self.f_pattern: Callable | None = None
-        self._equation_pins: tuple[SharedVariable, SharedVariable, SharedVariable] | None = None
+        self.f_unpinned_system: Callable | None = None
+        self.f_unpinned_system_and_jac: Callable | None = None
+        self._equation_pins: tuple[np.ndarray, np.ndarray] | None = None
 
     @property
     def n_variables(self) -> int:
@@ -358,21 +354,15 @@ class CGEModel:
 
             extended.n_equations, model.n_equations  # (3, 2)
         """
-        return self._copy(frozen_data=())
+        return self._copy(data={})
 
-    def _copy(self, frozen_data: Sequence[str]) -> "CGEModel":
-        """Return an uncompiled copy of the model in which the data named in ``frozen_data`` are constants."""
-        unknown = [name for name in frozen_data if name not in self._data]
+    def _copy(self, data: Mapping[str, Any]) -> "CGEModel":
+        """Return an uncompiled copy of the model whose data named in ``data`` take the values given there."""
+        unknown = [name for name in data if name not in self._data]
         if unknown:
             raise ValueError(
                 f"{subject_with_verb(unknown, singular='is', plural='are')} not data of the model. Its data "
                 f"are {self.data_names}."
-            )
-        unbound_names = self.unbound_data_names
-        unbound = [name for name in frozen_data if name in unbound_names]
-        if unbound:
-            raise ValueError(
-                f"{subject_with_verb(unbound, singular='has', plural='have')} no values to freeze."
             )
 
         clone = CGEModel(coords=self.coords)
@@ -381,14 +371,14 @@ class CGEModel:
         for datum in self.data:
             xtensor = self._model_objects[datum.name]
             tensor = xtensor.owner.inputs[0]
+            value = data[datum.name] if datum.name in data else _data_value(tensor)
             cloned_datum = clone._register_data(
                 name=datum.name,
-                value=_data_value(tensor),
+                value=value,
                 dims=datum.dims,
                 description=datum.description,
                 latex_name=datum.latex_name,
                 extend_subscript=datum.extend_subscript,
-                frozen=datum.name in frozen_data or isinstance(tensor, TensorConstant),
             )
             cloned_datum.__class__ = type(xtensor)
             replacements[tensor] = cloned_datum.owner.inputs[0]
@@ -543,7 +533,8 @@ class CGEModel:
         self.f_jac = None
         self.f_path = None
         self.f_sparse_system_and_jac = None
-        self.f_pattern = None
+        self.f_unpinned_system = None
+        self.f_unpinned_system_and_jac = None
 
     def _register_model_object(
         self,
@@ -590,7 +581,6 @@ class CGEModel:
         description: str | None,
         latex_name: str | None,
         extend_subscript: bool | int,
-        frozen: bool,
     ) -> ModelObjectVariable:
         self._check_object_name(name)
         obj = Data(
@@ -618,9 +608,7 @@ class CGEModel:
                     f"Data {name!r} has shape {value.shape}, but its dims {list(normalized_dims)} have shape "
                     f"{shape}."
                 )
-            tensor = (
-                pt.constant(value, name=name) if frozen else shared(value, name=name, shape=shape)
-            )
+            tensor = pt.constant(value, name=name)
         xtensor = xtensor_from_tensor(tensor, dims=normalized_dims, name=name)
         xtensor.__class__ = ModelObjectVariable
 
@@ -820,9 +808,8 @@ class CGEModel:
         compile_list = list(_parse_compile_kwarg(functions_to_compile) or [])
 
         compile_mode = _compile_mode(mode)
-        self._create_equation_pins(mode=compile_mode)
-
         (
+            structure,
             self.f_system,
             self.f_jac,
             self.f_resid,
@@ -831,6 +818,8 @@ class CGEModel:
             self.f_hessp,
             self.f_path,
             self.f_sparse_system_and_jac,
+            self.f_unpinned_system,
+            self.f_unpinned_system_and_jac,
         ) = compile_pytensor_cge_functions(
             cge_model=self,
             functions_to_compile=compile_list,
@@ -840,6 +829,9 @@ class CGEModel:
             mode=compile_mode,
             use_scan_path=use_scan_path,
             use_sparse_matrices=use_sparse_matrices,
+        )
+        self._equation_pins = (
+            (structure.equations, structure.unknowns) if structure.pinned.any() else None
         )
         self._compiled = compile_list
         self._compile_settings = {
@@ -854,127 +846,31 @@ class CGEModel:
 
         return self
 
-    def _create_equation_pins(self, mode: Mode) -> None:
-        """
-        Create the shared state that replaces equations with pins on unknowns, for models whose data can free one.
-
-        Only data can zero an equation's dependence on an unknown. Shared data can change after compiling, so a model
-        with shared data always gets pins. Frozen data fix the sparsity pattern, so a model whose data are all frozen
-        gets pins only when that pattern leaves an unknown undetermined, and other frozen models keep sharing compiled
-        functions. A model keeps its pins across compiles, so compiling the same graph again hits the compile cache.
-        """
-        # The compile modules import this module.
-        from cge_modeling.compile.pytensor import compile_data_pattern_function
-
-        if (
-            self._equation_pins is not None
-            and self._equation_pins[0].get_value().size == self.n_equations
-        ):
-            return
-
-        needs_pins = self._has_shared_data()
-        if not needs_pins and self.data_names:
-            self.f_pattern = compile_data_pattern_function(self, mode=mode)
-            needs_pins = self._pattern_leaves_unknowns_free(self.f_pattern)
-        if not needs_pins:
-            self._equation_pins = None
-            return
-
-        self._equation_pins = (
-            shared(np.zeros(self.n_equations, dtype=bool), name="pinned_equations"),
-            shared(np.zeros(self.n_equations, dtype="int64"), name="pinned_unknowns"),
-            shared(np.zeros(self.n_equations), name="pinned_values"),
-        )
-
-    def _has_shared_data(self) -> bool:
-        return any(isinstance(self.get(name), SharedVariable) for name in self.data_names)
-
-    def _pattern_leaves_unknowns_free(self, f_pattern: Callable[..., Any]) -> bool:
+    def _check_replaced_equations(self, x: np.ndarray, theta: np.ndarray, atol: float) -> None:
+        """Raise unless the equations that pins replace hold at ``x`` and the other equations imply them there."""
         # cge_modeling.tools.calibration imports this module.
-        from cge_modeling.tools.calibration import solve_order
-
-        # The pattern treats variable and parameter values as unknown, so any point gives the same pattern.
-        pattern = f_pattern(np.ones(self.n_variables), np.ones(self.n_parameters))
-        _, equations, _ = solve_order(np.asarray(pattern, dtype=bool))
-        return bool(equations.size)
-
-    def _free_unknowns(
-        self, x: np.ndarray, theta: np.ndarray, atol: float
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """
-        Find the unknowns that no equation determines at the current data, and the equations to replace with pins.
-
-        Parameters
-        ----------
-        x : ndarray
-            Flat variable values at which to check that the replaced equations hold and the others imply them.
-        theta : ndarray
-            Flat parameter values at that point.
-        atol : float
-            Largest absolute residual that counts as holding.
-
-        Returns
-        -------
-        equations : ndarray of int
-            Positions of the equations to replace, empty for a model compiled without pins.
-        unknowns : ndarray of int
-            Position in ``x`` of the unknown each replaced equation pins.
-        """
-        # The compile modules and cge_modeling.tools.calibration import this module.
-        from cge_modeling.compile.pytensor import compile_data_pattern_function
-        from cge_modeling.tools.calibration import check_redundant_equations, solve_order
+        from cge_modeling.tools.calibration import check_redundant_equations
 
         if self._equation_pins is None:
-            return np.array([], dtype=int), np.array([], dtype=int)
-        if self.f_pattern is None:
-            self.f_pattern = compile_data_pattern_function(self, mode=self.mode)
-        _, equations, unknowns = solve_order(np.asarray(self.f_pattern(x, theta), dtype=bool))
-        if not equations.size:
-            return equations, unknowns
+            return
+        equations, _ = self._equation_pins
 
-        if self.f_jac is None and self.f_sparse_system_and_jac is None:
+        if self.f_unpinned_system_and_jac is None:
             self._compile_missing({"root"}, compile_kwargs=None)
-        if self.f_sparse_system_and_jac is not None:
-            residual, jacobian = self.f_sparse_system_and_jac(x, theta)
-        else:
-            residual = np.asarray(self._compiled_function("f_system")(x, theta))
-            jacobian = np.asarray(self._compiled_function("f_jac")(x, theta))
+        residual, jacobian = cast(Callable, self.f_unpinned_system_and_jac)(x, theta)
         check_redundant_equations(
-            jacobian, residual, equations, self.unpacked_equation_names, atol=atol
+            jacobian, np.asarray(residual), equations, self.unpacked_equation_names, atol=atol
         )
-        return equations, unknowns
 
-    @contextmanager
-    def _pinned(self, x: np.ndarray, equations: np.ndarray, unknowns: np.ndarray) -> Iterator[None]:
-        """Replace ``equations`` with pins holding ``unknowns`` at their values in ``x``, until the block exits."""
-        if self._equation_pins is None or not equations.size:
-            yield
-            return
-        pinned_equations, pinned_unknowns, pinned_values = self._equation_pins
-        pinned = np.zeros(self.n_equations, dtype=bool)
-        positions = np.zeros(self.n_equations, dtype="int64")
-        values = np.zeros(self.n_equations)
-        pinned[equations] = True
-        positions[equations] = unknowns
-        values[equations] = x[unknowns]
-        pinned_unknowns.set_value(positions)
-        pinned_values.set_value(values)
-        pinned_equations.set_value(pinned)
-        try:
-            yield
-        finally:
-            pinned_equations.set_value(np.zeros(self.n_equations, dtype=bool))
-
-    def _warn_unless_replaced_equations_hold(
-        self, solution: xr.DataTree, replaced_equations: np.ndarray, atol: float
-    ) -> None:
+    def _warn_unless_replaced_equations_hold(self, solution: xr.DataTree, atol: float) -> None:
         """Warn when an equation replaced by a pin during the simulation does not hold at its ``solution``."""
-        if not replaced_equations.size:
+        if self._equation_pins is None:
             return
+        replaced_equations, _ = self._equation_pins
         x, theta = variable_dict_to_flat_array(
             _final_state(solution), self.variables, self.parameters
         )
-        residual = np.asarray(self._compiled_function("f_system")(x, theta))[replaced_equations]
+        residual = np.asarray(cast(Callable, self.f_unpinned_system)(x, theta))[replaced_equations]
         failing = [
             self.unpacked_equation_names[equation]
             for equation in replaced_equations[np.abs(residual) > atol]
@@ -1282,13 +1178,7 @@ class CGEModel:
 
     def get(
         self, names: str | list[str] | None = None
-    ) -> (
-        Variable
-        | Parameter
-        | SharedVariable
-        | TensorConstant
-        | list[Variable | Parameter | SharedVariable | TensorConstant]
-    ):
+    ) -> Variable | Parameter | TensorConstant | list[Variable | Parameter | TensorConstant]:
         """
         Return variables, parameters or data by name.
 
@@ -1299,12 +1189,11 @@ class CGEModel:
 
         Returns
         -------
-        out : Variable, Parameter, SharedVariable, TensorConstant, or list of them
+        out : Variable, Parameter, TensorConstant, or list of them
             The requested object when one name is given, otherwise the list of requested objects. Variables and
             parameters are returned as their records, which hold dims and descriptions. Data are returned as the
-            shared variable that holds their value, so ``model.get(name).set_value(value)`` changes it. Data frozen by
-            :func:`~cge_modeling.freeze_data` are returned as constants. ``model[name]`` returns the symbolic
-            expression of any of them, for building equations and deterministics.
+            constant that holds their value, which :func:`~cge_modeling.replace_data` changes on a copy of the model.
+            ``model[name]`` returns the symbolic expression of any of them, for building equations and deterministics.
 
         Examples
         --------
@@ -1327,7 +1216,7 @@ class CGEModel:
         if isinstance(names, str):
             names = [names]
 
-        out: list[Variable | Parameter | SharedVariable | TensorConstant] = []
+        out: list[Variable | Parameter | TensorConstant] = []
         for name in names:
             if name in self.variable_names:
                 out.append(self._variables[name])
@@ -2118,7 +2007,7 @@ class CGEModel:
         if shocked_data:
             raise ValueError(
                 f"{subject_with_verb(shocked_data, singular='is', plural='are')} data, which a simulation "
-                "cannot shock. Change data with model.get(name).set_value(value) before simulating."
+                "cannot shock. Simulate a copy with new data from cm.replace_data(model, {name: value}) instead."
             )
 
         solves_with_optimizer = use_optimizer or (
@@ -2195,7 +2084,7 @@ class CGEModel:
                     f"initial_state is not an equilibrium: its sum of squared residuals is {squared_error:.3e}, above "
                     f"equilibrium_tol={equilibrium_tol:g}."
                 )
-        replaced_equations, pinned_unknowns = self._free_unknowns(x0, theta0, atol=residual_atol)
+        self._check_replaced_equations(x0, theta0, atol=residual_atol)
 
         initial_values = deepcopy(x0_var_param)
         final_param_dict = create_final_param_dict(
@@ -2213,7 +2102,7 @@ class CGEModel:
             self._statistic_headings(statistics_mode),
             enabled=optimizer_kwargs.pop("progressbar", True),
         )
-        with progress, self._pinned(x0, replaced_equations, pinned_unknowns):
+        with progress:
             if use_path_approximation:
                 idata_path = self._solve_with_path(
                     x0_var_param,
@@ -2285,9 +2174,7 @@ class CGEModel:
                 )
 
         self._warn_unless_replaced_equations_hold(
-            groups["optimizer" if use_optimizer else "path"],
-            replaced_equations,
-            atol=residual_atol,
+            groups["optimizer" if use_optimizer else "path"], atol=residual_atol
         )
 
         result = xr.DataTree.from_dict(groups)

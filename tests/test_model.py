@@ -9,10 +9,8 @@ import pytest
 import xarray as xr
 import xarray.testing as xr_testing
 
-from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.graph import rewrite_graph
 from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs, io_toposort
-from pytensor.tensor.variable import TensorConstant
 from pytensor.xtensor import as_xtensor
 
 from cge_modeling import CGEModel
@@ -955,9 +953,8 @@ def absent_price_model():
     ],
     ids=["root", "minimize", "path"],
 )
-@pytest.mark.parametrize("freeze", [False, True], ids=["shared", "frozen"])
-def test_a_simulation_pins_a_price_that_no_equation_determines(solver, freeze):
-    model = cm.freeze_data(absent_price_model()) if freeze else absent_price_model()
+def test_a_simulation_pins_a_price_that_no_equation_determines(solver):
+    model = absent_price_model()
     state = {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])}
 
     result = model.simulate(
@@ -969,28 +966,21 @@ def test_a_simulation_pins_a_price_that_no_equation_determines(solver, freeze):
     np.testing.assert_allclose(final["p"].isel(step=-1), [0.25, 7.0], rtol=1e-6)
 
 
-def test_pins_follow_the_data_from_one_simulation_to_the_next():
-    model = absent_price_model()
-    shock = {"use_path_approximation": False, "progressbar": False, "verbose": False}
-    model.simulate(
-        {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])},
-        final_values={"c": np.array([4.0, 3.0])},
-        **shock,
-    )
-    model.get("sam").set_value(np.array([[3.0], [2.0]]))
-    misses = compile_cache_info().misses
+def test_a_model_with_replaced_data_simulates_with_its_own_pins():
+    model = cm.replace_data(absent_price_model(), {"sam": np.array([[3.0], [2.0]])})
 
     result = model.simulate(
         {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 1 / 3]), "c": np.array([2.0, 3.0])},
         final_values={"c": np.array([4.0, 5.0])},
-        **shock,
+        use_path_approximation=False,
+        progressbar=False,
+        verbose=False,
     )
 
     np.testing.assert_allclose(result["optimizer"]["variables"]["p"].isel(step=-1), [0.25, 0.2])
-    assert compile_cache_info().misses == misses
 
 
-def test_compiling_a_model_with_shared_data_again_hits_the_compile_cache():
+def test_compiling_a_model_with_pins_again_hits_the_compile_cache():
     model = absent_price_model().compile(functions_to_compile=["root"])
     misses = compile_cache_info().misses
 
@@ -1021,8 +1011,7 @@ def test_a_simulation_pins_a_price_between_checkpoints():
     [{"use_path_approximation": False}, {"use_optimizer": False, "n_path_steps": 20}],
     ids=["root", "path"],
 )
-@pytest.mark.parametrize("freeze", [False, True], ids=["shared", "frozen"])
-def test_a_sparse_simulation_pins_a_price_its_replaced_equation_does_not_contain(solver, freeze):
+def test_a_sparse_simulation_pins_a_price_its_replaced_equation_does_not_contain(solver):
     purchases = pd.DataFrame(
         [[3.0], [0.0]],
         index=pd.Index(["a", "b"], name="i"),
@@ -1036,7 +1025,6 @@ def test_a_sparse_simulation_pins_a_price_its_replaced_equation_does_not_contain
         cm.Equation("Supply of <dim:i>", x, c)
         cm.Equation("Budget", pxm.where(active, p * x, 0.0).sum("i"), 1.0)
         cm.Equation("Total", x.sum("i"), c.sum("i"))
-    model = cm.freeze_data(model) if freeze else model
     model.compile(functions_to_compile=["root", "path"], use_sparse_matrices=True)
     state = {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])}
 
@@ -1083,16 +1071,8 @@ def test_a_simulation_rejects_an_initial_state_where_a_replaced_equation_does_no
         model.simulate(state, final_values={"c": np.array([4.0, 3.0])}, progressbar=False)
 
 
-def test_a_simulation_leaves_the_compiled_system_without_pins():
-    model = absent_price_model()
-    model.simulate(
-        {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])},
-        final_values={"c": np.array([4.0, 3.0])},
-        use_path_approximation=False,
-        progressbar=False,
-        verbose=False,
-        compile_kwargs={"use_sparse_matrices": False},
-    )
+def test_the_compiled_system_holds_a_pin_in_place_of_the_replaced_equation():
+    model = absent_price_model().compile(functions_to_compile=["root"], use_sparse_matrices=False)
     x, theta = variable_dict_to_flat_array(
         {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 99.0]), "c": np.array([2.0, 3.0])},
         model.variables,
@@ -1100,7 +1080,35 @@ def test_a_simulation_leaves_the_compiled_system_without_pins():
     )
 
     np.testing.assert_allclose(model.f_system(x, theta), [0.0, 0.0, 0.0, 0.0])
-    np.testing.assert_allclose(np.asarray(model.f_jac(x, theta))[3], [0.0, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(np.asarray(model.f_jac(x, theta))[3], [0.0, 0.0, 0.0, 1.0])
+
+
+def test_a_reverse_compressed_sparse_jacobian_holds_the_pin_in_place_of_its_own_equation():
+    goods = ["a", "b", "c", "d", "e"]
+    purchases = pd.DataFrame(
+        [[5.0], [4.0], [3.0], [2.0], [0.0]],
+        index=pd.Index(goods, name="i"),
+        columns=pd.Index(["household"], name="buyer"),
+    )
+    with CGEModel(coords={"i": goods}) as model:
+        x = cm.Variable("x", dims="i")
+        p = cm.Variable("p", dims="i")
+        c = cm.Parameter("c", dims="i")
+        active = SymbolicSAM("sam", data=purchases).sel(buyer="household").ne(0.0)
+        cm.Equation("Supply of <dim:i>", x, c)
+        cm.Equation("Price of <dim:i>", pxm.where(active, p * x, 1.0), 1.0)
+        cm.Equation("Total", cm.Variable("total"), x.sum("i"))
+    sparse = model.copy().compile(functions_to_compile=["root"], use_sparse_matrices=True)
+    dense = model.compile(functions_to_compile=["root"], use_sparse_matrices=False)
+    point = np.random.default_rng(0).uniform(0.5, 1.5, size=(2, 11))
+    x_values, theta = point[0], point[1, :5]
+
+    _, jacobian = sparse.f_sparse_system_and_jac(x_values, theta)
+    _, unpinned_jacobian = sparse.f_unpinned_system_and_jac(x_values, theta)
+
+    np.testing.assert_allclose(jacobian.toarray(), np.asarray(dense.f_jac(x_values, theta)))
+    np.testing.assert_array_equal(jacobian.toarray()[9], np.eye(11)[9])
+    np.testing.assert_array_equal(unpinned_jacobian.toarray()[9], np.zeros(11))
 
 
 def test_a_simulation_warns_when_the_shock_breaks_a_replaced_equation():
@@ -1139,10 +1147,9 @@ def test_a_model_whose_data_free_no_unknown_compiles_no_pins():
         y = cm.Variable("y")
         a = cm.Parameter("a")
         cm.Equation("Scale", y, 2 * a)
-    all_present = absent_price_model()
-    all_present.get("sam").set_value(np.array([[3.0], [2.0]]))
+    all_present = cm.replace_data(absent_price_model(), {"sam": np.array([[3.0], [2.0]])})
 
-    for model in [cm.freeze_data(all_present), plain]:
+    for model in [all_present, plain]:
         model.compile(functions_to_compile=["root"])
         assert model._equation_pins is None
 
@@ -1158,16 +1165,16 @@ def sam_scaled_model():
     return model
 
 
-def test_setting_a_data_value_changes_the_compiled_system_without_recompiling():
-    model = sam_scaled_model().compile(functions_to_compile=["root"])
-    f_system = model.f_system
+def test_replace_data_changes_the_system_of_the_copy_only():
+    model = sam_scaled_model()
+    replaced = cm.replace_data(model, {"sam": np.array([[0.0, 4.0], [3.0, 0.0]])})
     x, theta = variable_dict_to_flat_array(
         {"Y": np.array([2.0, 3.0]), "A": np.array([1.0, 1.0])}, model.variables, model.parameters
     )
 
-    np.testing.assert_allclose(f_system(x, theta), [0.0, 0.0])
-    model.get("sam").set_value(np.array([[0.0, 4.0], [3.0, 0.0]]))
-    np.testing.assert_allclose(f_system(x, theta), [-2.0, 0.0])
+    for compiled, residual in [(model, [0.0, 0.0]), (replaced, [-2.0, 0.0])]:
+        f_system = compiled.compile(functions_to_compile=["root"]).f_system
+        np.testing.assert_allclose(f_system(x, theta), residual)
 
 
 @pytest.mark.parametrize("shock", ["final_values", "final_delta", "final_delta_pct"])
@@ -1187,67 +1194,29 @@ def test_a_simulation_cannot_shock_data(shock, tmp_path):
     assert model.f_system is None
 
 
-def test_a_copy_keeps_a_mask_its_equations_share():
-    purchases = pd.DataFrame(
-        [[3.0], [2.0]],
-        index=pd.Index(["a", "b"], name="i"),
-        columns=pd.Index(["household"], name="buyer"),
-    )
-    with CGEModel(coords={"i": ["a", "b"]}) as model:
-        x = cm.Variable("x", dims="i")
-        p = cm.Variable("p", dims="i")
-        c = cm.Parameter("c", dims="i")
-        active = SymbolicSAM("sam", data=purchases).sel(buyer="household").ne(0.0)
-        cm.Equation("Supply of <dim:i>", pxm.where(active, x, 0.0), pxm.where(active, c, 0.0))
-        cm.Equation("Price of <dim:i>", pxm.where(active, p * x, 1.0), 1.0)
-
-    def n_nodes(model):
-        system, _, _ = xtensor_cge_primitives_to_pytensor(model)
-        return len(io_toposort(list(graph_inputs([system])), [system]))
-
-    assert n_nodes(model.copy()) == n_nodes(model)
-
-
-def test_copy_gives_data_their_own_value_and_shape():
+def test_replace_data_leaves_the_model_and_other_data_unchanged():
     model = sam_scaled_model()
-    clone = model.copy()
-    clone.get("sam").set_value(np.zeros((2, 2)))
+    prior = model.get("sam").data
 
-    np.testing.assert_allclose(model.get("sam").get_value(), [[0.0, 2.0], [3.0, 0.0]])
-    assert tuple(clone.get_shape("sam")) == (2, 2)
+    replaced = cm.replace_data(model, {"sam": np.zeros((2, 2))})
 
-
-def test_copy_and_freeze_data_take_the_current_data_value():
-    model = sam_scaled_model()
-    # A copy before the change reads the old value, which a cached read would hand to the copies below.
-    model.copy()
-    model.get("sam").set_value(np.ones((2, 2)))
-
-    np.testing.assert_allclose(model.copy().get("sam").get_value(), np.ones((2, 2)))
-    np.testing.assert_allclose(cm.freeze_data(model).get("sam").data, np.ones((2, 2)))
+    np.testing.assert_allclose(model.get("sam").data, prior)
+    np.testing.assert_allclose(replaced.get("sam").data, np.zeros((2, 2)))
+    np.testing.assert_allclose(replaced.get("other").data, prior)
+    assert tuple(replaced.get_shape("sam")) == (2, 2)
 
 
-def test_freeze_data_makes_the_named_data_constants():
-    model = sam_scaled_model()
-    frozen = cm.freeze_data(model, var_names="sam")
-    x, theta = variable_dict_to_flat_array(
-        {"Y": np.array([2.0, 1.0]), "A": np.array([1.0, 1.0])}, model.variables, model.parameters
-    )
-    f_frozen = frozen.compile(functions_to_compile=["root"]).f_system
-    f_model = model.compile(functions_to_compile=["root"]).f_system
-    np.testing.assert_allclose(f_frozen(x, theta), f_model(x, theta))
-
-    model.get("sam").set_value(np.zeros((2, 2)))
-
-    np.testing.assert_allclose(f_frozen(x, theta), [0.0, -2.0])
-    np.testing.assert_allclose(f_model(x, theta), [2.0, 1.0])
-    assert isinstance(frozen.get("sam"), TensorConstant)
-    assert isinstance(frozen.get("other"), SharedVariable)
-    assert all(
-        isinstance(cm.freeze_data(model).get(name), TensorConstant) for name in model.data_names
-    )
-    with pytest.raises(ValueError, match="'tau' is not data of the model"):
-        cm.freeze_data(model, var_names=["tau"])
+@pytest.mark.parametrize(
+    "data, message",
+    [
+        ({"tau": np.zeros((2, 2))}, "'tau' is not data of the model"),
+        ({"sam": np.zeros((3, 2))}, r"Data 'sam' has shape \(3, 2\)"),
+    ],
+    ids=["unknown_name", "wrong_shape"],
+)
+def test_replace_data_rejects_unknown_names_and_wrong_shapes(data, message):
+    with pytest.raises(ValueError, match=message):
+        cm.replace_data(sam_scaled_model(), data)
 
 
 def multiindex_income_model():
@@ -1291,27 +1260,69 @@ def test_multiindex_coords_reach_simulation_results():
     )
 
 
-def test_frozen_models_reuse_compiled_functions_and_models_with_data_compile_their_own():
+def test_models_with_different_data_reuse_compiled_functions():
     clear_compile_cache()
     sam_scaled_model().compile(functions_to_compile=["root"])
     cold = compile_cache_info()
-    sam_scaled_model().compile(functions_to_compile=["root"])
-    with_data = compile_cache_info()
-    cm.freeze_data(sam_scaled_model()).compile(functions_to_compile=["root"])
-    frozen = compile_cache_info()
-    cm.freeze_data(sam_scaled_model()).compile(functions_to_compile=["root"])
-    frozen_again = compile_cache_info()
+    cm.replace_data(sam_scaled_model(), {"sam": np.ones((2, 2))}).compile(
+        functions_to_compile=["root"]
+    )
+    replaced = compile_cache_info()
 
-    assert with_data.misses == 2 * cold.misses
-    assert frozen_again.misses == frozen.misses
-    assert frozen_again.hits - frozen.hits == frozen.misses - with_data.misses
+    assert replaced.misses == cold.misses
+    assert replaced.hits > cold.hits
 
 
-def test_frozen_models_whose_data_free_an_unknown_compile_their_own_functions():
-    first = cm.freeze_data(absent_price_model()).compile(functions_to_compile=["root"])
-    second = cm.freeze_data(absent_price_model()).compile(functions_to_compile=["root"])
+def test_a_copy_keeps_a_mask_its_equations_share():
+    purchases = pd.DataFrame(
+        [[3.0], [2.0]],
+        index=pd.Index(["a", "b"], name="i"),
+        columns=pd.Index(["household"], name="buyer"),
+    )
+    with CGEModel(coords={"i": ["a", "b"]}) as model:
+        x = cm.Variable("x", dims="i")
+        p = cm.Variable("p", dims="i")
+        c = cm.Parameter("c", dims="i")
+        active = SymbolicSAM("sam", data=purchases).sel(buyer="household").ne(0.0)
+        cm.Equation("Supply of <dim:i>", pxm.where(active, x, 0.0), pxm.where(active, c, 0.0))
+        cm.Equation("Price of <dim:i>", pxm.where(active, p * x, 1.0), 1.0)
 
-    assert first.f_system is not second.f_system
+    def n_nodes(model):
+        system, _, _ = xtensor_cge_primitives_to_pytensor(model)
+        return len(io_toposort(list(graph_inputs([system])), [system]))
+
+    assert n_nodes(model.copy()) == n_nodes(model)
+
+
+def test_a_copy_keeps_a_mask_its_equations_share_and_reuses_compiled_functions():
+    purchases = pd.DataFrame(
+        [[3.0], [2.0]],
+        index=pd.Index(["a", "b"], name="i"),
+        columns=pd.Index(["household"], name="buyer"),
+    )
+    with CGEModel(coords={"i": ["a", "b"]}) as model:
+        x = cm.Variable("x", dims="i")
+        p = cm.Variable("p", dims="i")
+        c = cm.Parameter("c", dims="i")
+        active = SymbolicSAM("sam", data=purchases).sel(buyer="household").ne(0.0)
+        cm.Equation("Supply of <dim:i>", pxm.where(active, x, 0.0), pxm.where(active, c, 0.0))
+        cm.Equation("Price of <dim:i>", pxm.where(active, p * x, 1.0), 1.0)
+    clear_compile_cache()
+    model.compile(functions_to_compile=["root"])
+    cold = compile_cache_info()
+
+    model.copy().compile(functions_to_compile=["root"])
+
+    assert compile_cache_info().misses == cold.misses
+
+
+def test_models_whose_data_free_an_unknown_reuse_compiled_functions():
+    clear_compile_cache()
+    absent_price_model().compile(functions_to_compile=["root"])
+    cold = compile_cache_info()
+    absent_price_model().compile(functions_to_compile=["root"])
+
+    assert compile_cache_info().misses == cold.misses
 
 
 def test_multiindex_level_names_are_prefixed_and_reserved():

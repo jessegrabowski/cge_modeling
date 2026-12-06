@@ -280,7 +280,6 @@ def register_sam(
         description=None,
         latex_name=None,
         extend_subscript=False,
-        frozen=False,
     )
     matrix.__class__ = SAMVariable
     return matrix
