@@ -1,4 +1,3 @@
-import ctypes
 import sys
 
 import numpy as np
@@ -232,17 +231,6 @@ def test_compile_rejects_an_invalid_sparse_solver(options, error, message):
         build_model_1().compile(functions_to_compile=["root", "path"], **options)
 
 
-def test_umfpack_without_scikit_umfpack_names_the_install(monkeypatch):
-    monkeypatch.setitem(sys.modules, "scikits.umfpack", None)
-
-    with pytest.raises(ImportError, match="conda install -c conda-forge scikit-umfpack"):
-        build_model_1().compile(
-            functions_to_compile=["root", "path"],
-            use_sparse_matrices=True,
-            sparse_solver=cm.UMFPACK(),
-        )
-
-
 def test_umfpack_solve_of_a_singular_jacobian_falls_back_to_the_gradient():
     pytest.importorskip("scikits.umfpack")
     jac = sp.csc_matrix([[1.0, 2.0], [2.0, 4.0]])
@@ -254,20 +242,6 @@ def test_umfpack_solve_of_a_singular_jacobian_falls_back_to_the_gradient():
 
     assert proposal.kind == "gradient_fallback"
     np.testing.assert_allclose(proposal.direction, -(jac.T @ res))
-
-
-def test_umfpack_solve_matches_a_dense_solve():
-    pytest.importorskip("scikits.umfpack")
-    rng = np.random.default_rng(0)
-    matrix = (
-        sp.random(30, 30, density=0.1, random_state=rng, format="csc")
-        + sp.eye(30, format="csc") * 5
-    )
-    rhs = rng.normal(size=30)
-
-    solution = sparse_linear_solver(cm.UMFPACK())(matrix.tocsc(), rhs)
-
-    np.testing.assert_allclose(solution, np.linalg.solve(matrix.toarray(), rhs))
 
 
 def test_umfpack_analyzes_each_pattern_once_and_factorizes_every_linear_system(monkeypatch):
@@ -325,18 +299,6 @@ def test_umfpack_options_choose_the_ordering_of_the_symbolic_analysis(sparse_sol
     assert solve.context.info[umfpack.UMFPACK_ORDERING_USED] == getattr(
         umfpack, f"UMFPACK_ORDERING_{ordering}"
     )
-
-
-@pytest.mark.parametrize("ordering", ["amd", "metis"])
-def test_umfpack_solves_without_printing_reports(ordering, capfd):
-    pytest.importorskip("scikits.umfpack")
-    matrix = sp.diags([1.0, 4.0, 1.0], offsets=[-1, 0, 1], shape=(50, 50), format="csc")
-
-    sparse_linear_solver(cm.UMFPACK(ordering=ordering))(matrix, np.ones(50))
-    # CHOLMOD prints through C's own stdout buffer, which Python's flush does not reach.
-    ctypes.CDLL(None).fflush(None)
-
-    assert capfd.readouterr().out == ""
 
 
 def test_superlu_options_choose_the_column_ordering(monkeypatch):

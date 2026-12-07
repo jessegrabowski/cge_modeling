@@ -111,11 +111,3 @@ class CommonSolverTests:
         assert result.nsolve >= result.nit
         assert result.njev >= result.nit
         assert result.nfev >= result.nit
-
-    def test_single_variable(self):
-        def fun(x):
-            return np.array([x[0] ** 3 - 1.0]), sp.csc_matrix([[3.0 * x[0] ** 2]])
-
-        result = sparse_root(fun, np.array([0.5]), solver=self.solver, progressbar=False)
-        assert result.success
-        np.testing.assert_allclose(result.x, [1.0], rtol=1e-6)

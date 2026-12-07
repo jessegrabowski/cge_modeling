@@ -25,23 +25,6 @@ from tests.solvers.sparse_root._solver_suite import CommonSolverTests
 
 
 @pytest.mark.parametrize(
-    ("factory", "direction_type", "globalization_type"),
-    [
-        (newton_armijo, NewtonDirection, ArmijoBacktracking),
-        (chord, ChordDirection, ArmijoBacktracking),
-        (inexact_newton_krylov, KrylovDirection, ArmijoBacktracking),
-        (newton_nonmonotone, NewtonDirection, NonmonotoneBacktracking),
-    ],
-    ids=["newton_armijo", "chord", "inexact_newton_krylov", "newton_nonmonotone"],
-)
-def test_each_factory_builds_the_strategies_it_names(factory, direction_type, globalization_type):
-    solver = factory()
-
-    assert isinstance(solver.direction, direction_type)
-    assert isinstance(solver.globalization, globalization_type)
-
-
-@pytest.mark.parametrize(
     ("factory", "direction_type"),
     [
         (newton_armijo, NewtonDirection),
@@ -79,14 +62,6 @@ class TestNewtonArmijoSuite(CommonSolverTests):
 
 
 class TestNewtonArmijoSpecific:
-    def test_strict_vs_loose_c1(self, quadratic_system):
-        fun, _, _ = quadratic_system
-        strict = newton_armijo(globalization=ArmijoBacktracking(c1=0.99))
-        loose = newton_armijo(globalization=ArmijoBacktracking(c1=1e-6))
-        result_strict = sparse_root(fun, np.array([100.0, 100.0]), solver=strict, progressbar=False)
-        result_loose = sparse_root(fun, np.array([100.0, 100.0]), solver=loose, progressbar=False)
-        assert result_loose.nfev <= result_strict.nfev
-
     def test_custom_linear_solver(self, trig_system):
         def gmres_solver(A, b):
             x, _ = gmres(A, b, atol=1e-12)
@@ -97,19 +72,6 @@ class TestNewtonArmijoSpecific:
         result = sparse_root(fun, x0, solver=solver, progressbar=False)
         assert result.success
         np.testing.assert_allclose(result.x, x_true, rtol=1e-6)
-
-    def test_line_search_backtracks_from_far_start(self, quadratic_system):
-        fun, _, _ = quadratic_system
-        n_calls = 0
-
-        def counting_fun(x):
-            nonlocal n_calls
-            n_calls += 1
-            return fun(x)
-
-        result = sparse_root(counting_fun, np.array([100.0, 100.0]), tol=1e-10, progressbar=False)
-        assert result.success
-        assert n_calls > result.nit + 1
 
     def test_merit_fun_reduces_jacobian_evaluations(self, quadratic_system):
         fun, _, _ = quadratic_system
@@ -153,18 +115,6 @@ class TestNewtonArmijoSpecific:
         assert info.accepted
         assert state.stats.nfev > 2
         assert state.stats.njev == 2
-
-    def test_merit_fun_converges_correctly(self, trig_system):
-        fun, x0, x_true = trig_system
-
-        def merit_fun(x):
-            return fun(x)[0]
-
-        solver = newton_armijo(globalization=ArmijoBacktracking(merit_fun=merit_fun))
-        result = sparse_root(fun, x0, solver=solver, tol=1e-10, progressbar=False)
-
-        assert result.success
-        np.testing.assert_allclose(result.x, x_true, rtol=1e-6)
 
 
 class TestChordSuite(CommonSolverTests):

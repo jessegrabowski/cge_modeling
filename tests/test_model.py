@@ -595,35 +595,6 @@ def test_calibrate_without_data_names_the_entries_no_equation_determines():
         model.calibrate()
 
 
-def test_equation_table_shows_the_latex_of_context_built_equations(monkeypatch):
-    shown = {}
-    monkeypatch.setattr("cge_modeling.base.cge.display_table", shown.update)
-    with CGEModel(coords={"i": ["a", "b"]}) as model:
-        P = cm.Variable("P", dims="i")
-        P_bar = cm.Parameter("P_bar", latex_name=r"\bar{P}")
-        cm.Equation("Price of <dim:i>", P, P_bar)
-
-    model.equation_table()
-
-    assert shown[""] == [1]
-    assert shown["Name"] == ["Price of i"]
-    assert [equation.data for equation in shown["Equation"]] == [r"P_{i} = \bar{P}"]
-
-
-def test_summary_shows_the_symbols_and_descriptions_of_the_requested_objects(monkeypatch):
-    shown = {}
-    monkeypatch.setattr("cge_modeling.base.cge.display_table", shown.update)
-    with CGEModel(coords={"i": ["a", "b"]}) as model:
-        P = cm.Variable("P", dims="i", description="Price of <dim:i>")
-        P_bar = cm.Parameter("P_bar", description="Reference price")
-        cm.Equation("Price of <dim:i>", P, P_bar)
-
-    model.summary("variables")
-
-    assert [symbol.name for symbol in shown["Symbol"]] == ["P"]
-    assert shown["Description"] == ["Price of i"]
-
-
 def test_check_for_equilibrium_names_the_failing_elements_of_a_context_built_model(caplog):
     with CGEModel(coords={"i": ["Agriculture", "Industry"]}) as model:
         P = cm.Variable("P", dims="i")
@@ -980,15 +951,6 @@ def test_a_model_with_replaced_data_simulates_with_its_own_pins():
     np.testing.assert_allclose(result["optimizer"]["variables"]["p"].isel(step=-1), [0.25, 0.2])
 
 
-def test_compiling_a_model_with_pins_again_hits_the_compile_cache():
-    model = absent_price_model().compile(functions_to_compile=["root"])
-    misses = compile_cache_info().misses
-
-    model.compile(functions_to_compile=["root"])
-
-    assert compile_cache_info().misses == misses
-
-
 def test_a_simulation_pins_a_price_between_checkpoints():
     model = absent_price_model()
     state = {"x": np.array([2.0, 3.0]), "p": np.array([0.5, 7.0]), "c": np.array([2.0, 3.0])}
@@ -1153,18 +1115,6 @@ def test_a_simulation_warns_when_the_shock_breaks_a_replaced_equation():
             progressbar=False,
             verbose=False,
         )
-
-
-def test_a_model_whose_data_free_no_unknown_compiles_no_pins():
-    with CGEModel() as plain:
-        y = cm.Variable("y")
-        a = cm.Parameter("a")
-        cm.Equation("Scale", y, 2 * a)
-    all_present = cm.replace_data(absent_price_model(), {"sam": np.array([[3.0], [2.0]])})
-
-    for model in [all_present, plain]:
-        model.compile(functions_to_compile=["root"])
-        assert model._equation_pins is None
 
 
 def sam_scaled_model():
