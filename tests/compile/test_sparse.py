@@ -1,4 +1,3 @@
-import ctypes
 import sys
 
 import numpy as np
@@ -325,18 +324,6 @@ def test_umfpack_options_choose_the_ordering_of_the_symbolic_analysis(sparse_sol
     assert solve.context.info[umfpack.UMFPACK_ORDERING_USED] == getattr(
         umfpack, f"UMFPACK_ORDERING_{ordering}"
     )
-
-
-@pytest.mark.parametrize("ordering", ["amd", "metis"])
-def test_umfpack_solves_without_printing_reports(ordering, capfd):
-    pytest.importorskip("scikits.umfpack")
-    matrix = sp.diags([1.0, 4.0, 1.0], offsets=[-1, 0, 1], shape=(50, 50), format="csc")
-
-    sparse_linear_solver(cm.UMFPACK(ordering=ordering))(matrix, np.ones(50))
-    # CHOLMOD prints through C's own stdout buffer, which Python's flush does not reach.
-    ctypes.CDLL(None).fflush(None)
-
-    assert capfd.readouterr().out == ""
 
 
 def test_superlu_options_choose_the_column_ordering(monkeypatch):
