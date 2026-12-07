@@ -11,7 +11,7 @@ import xarray.testing as xr_testing
 
 from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.graph import rewrite_graph
-from pytensor.graph.traversal import explicit_graph_inputs
+from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs, io_toposort
 from pytensor.tensor.variable import TensorConstant
 from pytensor.xtensor import as_xtensor
 
@@ -19,6 +19,7 @@ from cge_modeling import CGEModel
 from cge_modeling import model as cm
 from cge_modeling.base.utilities import variable_dict_to_flat_array
 from cge_modeling.compile.cache import clear_compile_cache, compile_cache_info
+from cge_modeling.compile.pytensor import xtensor_cge_primitives_to_pytensor
 from cge_modeling.tools.output_tools import datatree_to_value_dict
 from cge_modeling.tools.sam_estimation import SymbolicSAM
 from tests.utilities.models import (
@@ -1184,6 +1185,27 @@ def test_a_simulation_cannot_shock_data(shock, tmp_path):
             progressbar=False,
         )
     assert model.f_system is None
+
+
+def test_a_copy_keeps_a_mask_its_equations_share():
+    purchases = pd.DataFrame(
+        [[3.0], [2.0]],
+        index=pd.Index(["a", "b"], name="i"),
+        columns=pd.Index(["household"], name="buyer"),
+    )
+    with CGEModel(coords={"i": ["a", "b"]}) as model:
+        x = cm.Variable("x", dims="i")
+        p = cm.Variable("p", dims="i")
+        c = cm.Parameter("c", dims="i")
+        active = SymbolicSAM("sam", data=purchases).sel(buyer="household").ne(0.0)
+        cm.Equation("Supply of <dim:i>", pxm.where(active, x, 0.0), pxm.where(active, c, 0.0))
+        cm.Equation("Price of <dim:i>", pxm.where(active, p * x, 1.0), 1.0)
+
+    def n_nodes(model):
+        system, _, _ = xtensor_cge_primitives_to_pytensor(model)
+        return len(io_toposort(list(graph_inputs([system])), [system]))
+
+    assert n_nodes(model.copy()) == n_nodes(model)
 
 
 def test_copy_gives_data_their_own_value_and_shape():
