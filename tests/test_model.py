@@ -13,7 +13,7 @@ from pytensor.graph import rewrite_graph
 from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs, io_toposort
 from pytensor.xtensor import as_xtensor
 
-from cge_modeling import CGEModel
+from cge_modeling import UMFPACK, CGEModel, SuperLU
 from cge_modeling import model as cm
 from cge_modeling.base.utilities import variable_dict_to_flat_array
 from cge_modeling.compile.cache import clear_compile_cache, compile_cache_info
@@ -1011,11 +1011,15 @@ def test_a_simulation_pins_a_price_between_checkpoints():
     [{"use_path_approximation": False}, {"use_optimizer": False, "n_path_steps": 20}],
     ids=["root", "path"],
 )
-@pytest.mark.parametrize("sparse_solver", ["superlu", "umfpack"])
+@pytest.mark.parametrize(
+    "sparse_solver",
+    [SuperLU(), UMFPACK(), UMFPACK(ordering="metis")],
+    ids=["superlu", "umfpack", "umfpack_metis"],
+)
 def test_a_sparse_simulation_pins_a_price_its_replaced_equation_does_not_contain(
     solver, sparse_solver
 ):
-    if sparse_solver == "umfpack":
+    if isinstance(sparse_solver, UMFPACK):
         pytest.importorskip("scikits.umfpack")
     purchases = pd.DataFrame(
         [[3.0], [0.0]],

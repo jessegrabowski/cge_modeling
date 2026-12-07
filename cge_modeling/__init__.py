@@ -10,6 +10,7 @@ from cge_modeling.model import (
     replace_data,
 )
 from cge_modeling.compile.pytensor_tools import prod_to_no_zero_prod
+from cge_modeling.compile.sparse import UMFPACK, SuperLU
 from cge_modeling.plotting import plot_bar, plot_areas, plot_lines
 from cge_modeling.tools.output_tools import display_info_as_table, index_by_parameter
 from cge_modeling.tools.sam_estimation import (
@@ -47,6 +48,7 @@ except PackageNotFoundError:
 
 __all__ = [
     "KL",
+    "UMFPACK",
     "CGEModel",
     "Deterministic",
     "Equation",
@@ -54,6 +56,7 @@ __all__ = [
     "Parameter",
     "Pearson",
     "ReverseKL",
+    "SuperLU",
     "SymbolicSAM",
     "Variable",
     "cells_forced_to_zero",
