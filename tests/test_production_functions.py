@@ -1,11 +1,12 @@
+from typing import cast
+
 import numpy as np
 import pandas as pd
 import pytensor
 import pytest
 
-from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.graph import rewrite_graph
-from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs, io_toposort
+from pytensor.graph.traversal import explicit_graph_inputs, io_toposort
 from pytensor.scalar import Switch
 from pytensor.tensor.elemwise import Elemwise
 from pytensor.xtensor import as_xtensor
@@ -404,10 +405,12 @@ def test_an_absent_output_drops_its_price_and_zeroes_its_factors(block):
     x, theta = variable_dict_to_flat_array(point, model.variables, model.parameters)
     jacobian = np.asarray(model.f_jac(x, theta))
     price = [variable.name for variable in model.variables].index("P_Y")
+    replaced, pinned = cast(tuple[np.ndarray, np.ndarray], model._equation_pins)
 
     np.testing.assert_allclose(model.f_system(x, theta), 0.0, atol=1e-12)
     assert np.isfinite(jacobian).all()
-    assert not jacobian[:, price].any()
+    assert list(pinned) == [price]
+    np.testing.assert_array_equal(np.flatnonzero(jacobian[:, price]), replaced)
 
 
 def test_an_output_mask_over_some_sectors_drops_only_their_prices():
@@ -451,10 +454,12 @@ def test_an_output_mask_over_some_sectors_drops_only_their_prices():
         return np.flatnonzero(indicator)[0]
 
     jacobian = np.asarray(model.f_jac(x, theta))
+    replaced, pinned = cast(tuple[np.ndarray, np.ndarray], model._equation_pins)
 
     np.testing.assert_allclose(model.f_system(x, theta), 0.0, atol=1e-12)
     assert jacobian[:, column_of_P_Z(0)].any()
-    assert not jacobian[:, column_of_P_Z(1)].any()
+    assert list(pinned) == [column_of_P_Z(1)]
+    np.testing.assert_array_equal(np.flatnonzero(jacobian[:, column_of_P_Z(1)]), replaced)
 
 
 def test_an_absent_dixit_stiglitz_output_zeroes_every_variety():
@@ -546,7 +551,7 @@ def capital_by_activity_block(block, mask_kind):
                 product_mask=[uses_capital, True],
             )
         cm.Equation("Output target", Y, 1.0)
-    return cm.freeze_data(model) if mask_kind == "frozen" else model
+    return model
 
 
 def variety_block(mask_kind):
@@ -575,10 +580,10 @@ def variety_block(mask_kind):
             factor_mask=has_variety,
         )
         cm.Equation("Output target", Y, 1.0)
-    return cm.freeze_data(model) if mask_kind == "frozen" else model
+    return model
 
 
-@pytest.mark.parametrize("mask_kind", ["constant", "shared", "frozen"])
+@pytest.mark.parametrize("mask_kind", ["constant", "sam"])
 @pytest.mark.parametrize(
     "build, point",
     [
@@ -608,7 +613,7 @@ def test_a_mask_that_varies_by_element_gives_finite_derivatives(build, point, ma
 
 
 def test_calibration_solves_the_shares_given_as_nan_and_keeps_a_masked_share():
-    model = cm.freeze_data(capital_by_activity_block("CES", "shared"))
+    model = capital_by_activity_block("CES", "sam")
     prices = {"Y": [1.0, 1.0], "r": 1.0, "w": 1.0}
     quantities = model.calibrate({**prices, "alpha": [0.0, 0.5]})
 
@@ -628,9 +633,7 @@ def test_calibration_solves_the_shares_given_as_nan_and_keeps_a_masked_share():
 def test_an_empty_sam_cell_calibrates_to_a_zero_share(block):
     model = two_factor_block(block, lambda alpha: [alpha], factor_mask=empty_capital_cell_mask)
 
-    state = cm.freeze_data(model).calibrate(
-        {"Y": 1.0, "P_Y": 1.0, "K": 0.0, "L": 1.0, "r": 1.0, "w": 1.0}
-    )
+    state = model.calibrate({"Y": 1.0, "P_Y": 1.0, "K": 0.0, "L": 1.0, "r": 1.0, "w": 1.0})
 
     assert state["converged"]
     np.testing.assert_allclose(state["parameters"]["alpha"], 0.0, atol=1e-12)
@@ -730,21 +733,6 @@ def test_a_sam_mask_drops_the_varieties_it_marks_absent():
 def test_an_invalid_mask_is_rejected(block, factor_mask, error, message):
     with pytest.raises(error, match=message):
         two_factor_block(block, lambda alpha: [alpha], factor_mask=factor_mask)
-
-
-def test_freeze_data_puts_the_mask_constant_into_the_equations():
-    model = two_factor_block("CES", lambda alpha: [alpha], factor_mask=empty_capital_cell_mask)
-
-    def shared_inputs(model):
-        residual = model._xtensor_equations["Block: demand for K"].residual
-        return [
-            variable
-            for variable in graph_inputs([residual])
-            if isinstance(variable, SharedVariable)
-        ]
-
-    assert [variable.name for variable in shared_inputs(model)] == ["sam"]
-    assert shared_inputs(cm.freeze_data(model)) == []
 
 
 def dixit_stiglitz_block():

@@ -28,6 +28,7 @@ def scan_path_endpoint(step_method, n_steps, vectorize_jacobian=True):
         parameters,
         step_method=step_method,
         vectorize_jacobian=vectorize_jacobian,
+        structure_inputs=[],
     )
     f = pytensor.function(inputs, trajectory)
     v1, v2, _ = f(np.ones(2), np.ones(1), np.array([2.0]), n_steps)

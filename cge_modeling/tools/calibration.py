@@ -85,9 +85,8 @@ def compile_calibration_system(model: "CGEModel") -> CalibrationSystem:
         residual, jacobian_rows = residual_and_jvp_columns(values, directions)
         return residual, jacobian_rows.T
 
-    data = [model.get(name) for name in model.data_names]
     pattern_function = compile_with_packed_inputs(
-        inputs=[("z", entries)], outputs=jacobian_sparsity_vjp(system, entries, fixed_inputs=data)
+        inputs=[("z", entries)], outputs=jacobian_sparsity_vjp(system, entries)
     )
 
     return CalibrationSystem(
@@ -282,8 +281,7 @@ def solve_block(
         object_pronoun = "it" if undetermined.size == 1 else "them"
         raise UndeterminedBlockError(
             f"{equation_names} {verb} not depend on {[unknown_names[column] for column in undetermined]} at the "
-            f"solution, so {pronoun} cannot determine {object_pronoun}. If you are using a data-dependent mask, "
-            "calling cm.freeze_data can sometimes fix this. Otherwise, this is likely an issue with your model "
+            f"solution, so {pronoun} cannot determine {object_pronoun}. This is likely an issue with your model "
             "definition."
         )
     if not residual_is_converged(residual):

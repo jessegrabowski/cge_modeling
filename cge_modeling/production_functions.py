@@ -250,7 +250,7 @@ def CobbDouglas(
     output_mask : bool or XTensorVariable, optional
         Whether the output is present, as a bool or a boolean mask over the output's dims built from data, such as
         ``sam.sel(...).ne(0)``. Where the output is absent, the production equation reads ``0 = 0`` and every factor is
-        absent, so no equation of the block determines the output price. When the mask comes from shared data, a
+        absent, so no equation of the block determines the output price. When the mask comes from data, a
         simulation holds that price at its value in the initial state. Masks on the factors do not remove the production
         equation, so where every factor is absent, mark the output absent too. Default is None, which marks the output
         present everywhere.
@@ -295,7 +295,7 @@ def CobbDouglas(
 
     Mask what a SAM shows as empty. Services pay no capital, so ``factor_mask`` keeps their capital demand at zero
     and drops capital from their technology. The nuclear sector has no activity, so ``output_mask`` drops its
-    production equation. Both masks read the SAM, so they follow its values through ``set_value``:
+    production equation. Both masks read the SAM, so they follow its values through :func:`~cge_modeling.replace_data`:
 
     .. code-block:: python
 
@@ -412,7 +412,7 @@ def CES(
     output_mask : bool or XTensorVariable, optional
         Whether the output is present, as a bool or a boolean mask over the output's dims built from data, such as
         ``sam.sel(...).ne(0)``. Where the output is absent, the zero-profit equation reads ``0 = 0`` and every factor is
-        absent, so no equation of the block determines the output price. When the mask comes from shared data, a
+        absent, so no equation of the block determines the output price. When the mask comes from data, a
         simulation holds that price at its value in the initial state. Masks on the factors do not remove the
         zero-profit equation, so where every factor is absent, mark the output absent too. Default is None, which marks
         the output present everywhere.
@@ -460,8 +460,8 @@ def CES(
 
     Mask what a SAM shows as empty. Services pay no capital, so ``factor_mask`` keeps their capital demand at zero.
     The nuclear sector has no activity, so ``output_mask`` drops its zero-profit equation. Both masks read the SAM,
-    so they follow its values through ``set_value``. Calibration cannot determine the share of an absent factor or
-    the price of an absent output, so give them, with NaN for the entries to solve for:
+    so they follow its values through :func:`~cge_modeling.replace_data`. Calibration cannot determine the share of
+    an absent factor or the price of an absent output, so give them, with NaN for the entries to solve for:
 
     .. code-block:: python
 
@@ -589,7 +589,7 @@ def CET(
     output_mask : bool or XTensorVariable, optional
         Whether the output is present, as a bool or a boolean mask over the output's dims built from data, such as
         ``sam.sel(...).ne(0)``. Where the output is absent, the zero-profit equation reads ``0 = 0`` and every product
-        is absent, so no equation of the block determines the output price. When the mask comes from shared data, a
+        is absent, so no equation of the block determines the output price. When the mask comes from data, a
         simulation holds that price at its value in the initial state. Masks on the products do not remove the
         zero-profit equation, so where every product is absent, mark the output absent too. Default is None, which marks
         the output present everywhere.
@@ -753,7 +753,7 @@ def DixitStiglitz(
     output_mask : bool or XTensorVariable, optional
         Whether the output is present, as a bool or a boolean mask over the output's dims built from data, such as
         ``sam.sel(...).ne(0)``. Where the output is absent, the zero-profit equation reads ``0 = 0`` and every variety
-        is absent, so no equation of the block determines the output price. When the mask comes from shared data, a
+        is absent, so no equation of the block determines the output price. When the mask comes from data, a
         simulation holds that price at its value in the initial state. Masks on the varieties do not remove the
         zero-profit equation, so where every variety is absent, mark the output absent too. Default is None, which marks
         the output present everywhere.
@@ -906,7 +906,7 @@ def Leontief(
     output_mask : bool or XTensorVariable, optional
         Whether the output is present, as a bool or a boolean mask over the output's dims built from data, such as
         ``sam.sel(...).ne(0)``. Where the output is absent, the zero-profit equation reads ``0 = 0`` and every factor is
-        absent, so no equation of the block determines the output price. When the mask comes from shared data, a
+        absent, so no equation of the block determines the output price. When the mask comes from data, a
         simulation holds that price at its value in the initial state. Masks on the factors do not remove the
         zero-profit equation, so where every factor is absent, mark the output absent too. Default is None, which marks
         the output present everywhere.

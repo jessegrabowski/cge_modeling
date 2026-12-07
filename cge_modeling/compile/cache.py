@@ -1,6 +1,11 @@
-from collections.abc import Sequence
-from functools import _CacheInfo, lru_cache
+import hashlib
 
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from functools import _CacheInfo, lru_cache
+from typing import Any
+
+import numpy as np
 import pytensor
 
 from pytensor.compile import Function
@@ -63,9 +68,65 @@ def compile_pytensor_function(
     return _compile_cached(graph, mode=mode, on_unused_input=on_unused_input)
 
 
+def cached_for_graph_and_data(
+    inputs: Sequence[Variable],
+    outputs: Variable | Sequence[Variable],
+    data: np.ndarray,
+    compute: Callable[[], Any],
+) -> Any:
+    """
+    Return ``compute()``, reusing an earlier result for a structurally identical graph and equal ``data``.
+
+    The cache holds as many results as the compiled function cache holds functions, drops the least recently used
+    one beyond that, and is emptied by :func:`clear_compile_cache`.
+
+    Parameters
+    ----------
+    inputs : sequence of Variable
+        Inputs of the graph the result depends on.
+    outputs : Variable or sequence of Variable
+        Outputs of that graph.
+    data : ndarray
+        The values the result was computed for.
+    compute : callable
+        Computes the result when no earlier one matches.
+
+    Returns
+    -------
+    result : Any
+        The result of ``compute()`` for this graph and data.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        import numpy as np
+        import pytensor.tensor as pt
+
+        from cge_modeling.compile.cache import cached_for_graph_and_data
+
+        x = pt.dvector("x")
+        data = np.arange(3.0)
+        total = cached_for_graph_and_data([x], x.sum(), data, compute=lambda: data.sum())
+        x_again = pt.dvector("x")
+        assert cached_for_graph_and_data([x_again], x_again.sum(), data, compute=lambda: None) == total
+    """
+    key = (
+        _GraphKey(tuple(inputs), outputs),
+        hashlib.sha256(np.ascontiguousarray(data).tobytes()).hexdigest(),
+    )
+    if key in _RESULTS:
+        _RESULTS.move_to_end(key)
+        return _RESULTS[key]
+    result = _RESULTS[key] = compute()
+    if len(_RESULTS) > _MAX_RESULTS:
+        _RESULTS.popitem(last=False)
+    return result
+
+
 def clear_compile_cache() -> None:
     """
-    Release all cached compiled functions.
+    Release all cached compiled functions, and the results :func:`cached_for_graph_and_data` holds.
 
     Examples
     --------
@@ -77,6 +138,7 @@ def clear_compile_cache() -> None:
         print(compile_cache_info().currsize)
     """
     _compile_cached.cache_clear()
+    _RESULTS.clear()
 
 
 def compile_cache_info() -> _CacheInfo:
@@ -133,7 +195,11 @@ class _GraphKey:
         return isinstance(other, _GraphKey) and self._identity == other._identity
 
 
-@lru_cache(maxsize=128)
+_MAX_RESULTS = 128
+_RESULTS: OrderedDict[tuple["_GraphKey", str], Any] = OrderedDict()
+
+
+@lru_cache(maxsize=_MAX_RESULTS)
 def _compile_cached(graph: _GraphKey, mode: str | Mode | None, on_unused_input: str) -> Function:
     return _compile(graph.inputs, graph.outputs, mode=mode, on_unused_input=on_unused_input)
 

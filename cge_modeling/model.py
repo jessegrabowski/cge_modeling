@@ -1,8 +1,9 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import xarray as xr
 
+from numpy.typing import ArrayLike
 from pytensor.xtensor.type import XTensorVariable
 
 from cge_modeling.base.cge import CGEModel
@@ -125,32 +126,31 @@ def Parameter(
     )
 
 
-def freeze_data(model: CGEModel, *, var_names: str | Sequence[str] | None = None) -> CGEModel:
+def replace_data(model: CGEModel, data: Mapping[str, ArrayLike]) -> CGEModel:
     """
-    Return an uncompiled copy of ``model`` in which data, such as the matrix of a SAM, are constants.
+    Return an uncompiled copy of ``model`` whose data, such as the matrix of a SAM, take new values.
 
-    The compiler folds constants, so expressions that only read data are computed once, and a mask that is the same
-    everywhere drops the branch it excludes. A model with unfrozen data compiles its own functions, because its data
-    can change, while frozen models with the same data reuse each other's compiled functions. The exception is frozen
-    data that leave an unknown no equation determines, such as the price of an absent good: the model then compiles
-    its own functions, which hold that unknown fixed during :meth:`~cge_modeling.base.cge.CGEModel.simulate`. Frozen
-    data cannot be changed with ``set_value``, and data declared on the copy afterward are not frozen.
+    Data are constants in a model's graph, so masks that read them fix which equations and unknowns the model has. New
+    data can change those, so they make a new model, which compiles its own functions the first time it is used. Data
+    not named in ``data`` keep their values.
 
     Parameters
     ----------
     model : CGEModel
-        The model whose data to freeze. It is left unchanged.
-    var_names : str or sequence of str, optional
-        Names of the data to freeze. Default is None, which freezes all of them.
+        The model whose data to replace. It is left unchanged.
+    data : mapping of str to array_like
+        New value of each named datum, with the shape its dims give. A pandas or xarray value is aligned to the
+        model's coords by its labels. Any other value is taken in the order of the coords. Values are cast to the
+        dtype the datum was built with, and a datum declared without values takes them here.
 
     Returns
     -------
-    frozen : CGEModel
-        A copy of ``model`` with the named data as constants.
+    replaced : CGEModel
+        A copy of ``model`` with the named data replaced.
 
     Examples
     --------
-    Freeze the matrix of a SAM declared in a model:
+    Double the wage bill of a SAM declared in a model:
 
     .. code-block:: python
 
@@ -170,14 +170,12 @@ def freeze_data(model: CGEModel, *, var_names: str | Sequence[str] | None = None
             wage_bill = cm.Variable("wage_bill")
             cm.Equation("Wage bill", wage_bill, sam.sel(row="Labor", col="Firms"))
 
-        frozen = cm.freeze_data(model)
-        frozen.get("sam")  # a constant, which has no set_value
+        doubled = prior.copy()
+        doubled.loc["Labor", "Firms"] = 200.0
+        replaced = cm.replace_data(model, {"sam": doubled.to_numpy()})
+        replaced.get("sam").data[0, 1]  # 200.0
     """
-    if var_names is None:
-        var_names = model.data_names
-    elif isinstance(var_names, str):
-        var_names = [var_names]
-    return model._copy(frozen_data=var_names)
+    return model._copy(data=data)
 
 
 def Equation(name: str, lhs: Any, rhs: Any, *, model: CGEModel | None = None) -> XTensorEquation:

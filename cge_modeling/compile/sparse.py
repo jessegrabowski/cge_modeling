@@ -1,6 +1,6 @@
 import warnings
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -19,7 +19,6 @@ from cge_modeling.compile.pytensor_tools import (
     pushforward,
 )
 from cge_modeling.solvers.sparse_root.direction import LinearSolver, superlu_solve
-from cge_modeling.sparsity import jacobian_sparsity_vjp
 
 
 def sparse_linear_solver(sparse_solver: SparseSolver) -> LinearSolver:
@@ -60,7 +59,7 @@ def sparse_linear_solver(sparse_solver: SparseSolver) -> LinearSolver:
     raise ValueError(f"Unknown sparse_solver {sparse_solver!r}. Use 'superlu' or 'umfpack'.")
 
 
-def color_jacobian_columns(pattern: np.ndarray) -> np.ndarray:
+def color_jacobian_columns(pattern: np.ndarray | sp.sparray) -> np.ndarray:
     """
     Color the columns of a Jacobian sparsity pattern so that no two columns of one color share a nonzero row.
 
@@ -71,7 +70,7 @@ def color_jacobian_columns(pattern: np.ndarray) -> np.ndarray:
 
     Parameters
     ----------
-    pattern : ndarray of bool
+    pattern : ndarray or sparse array of bool
         Structural nonzeros of the Jacobian, of shape ``(n_rows, n_columns)``.
 
     Returns
@@ -85,7 +84,7 @@ def color_jacobian_columns(pattern: np.ndarray) -> np.ndarray:
     )
 
 
-def color_jacobian_rows(pattern: np.ndarray) -> np.ndarray:
+def color_jacobian_rows(pattern: np.ndarray | sp.sparray) -> np.ndarray:
     """
     Color the rows of a Jacobian sparsity pattern so that no two rows of one color share a nonzero column.
 
@@ -94,7 +93,7 @@ def color_jacobian_rows(pattern: np.ndarray) -> np.ndarray:
 
     Parameters
     ----------
-    pattern : ndarray of bool
+    pattern : ndarray or sparse array of bool
         Structural nonzeros of the Jacobian, of shape ``(n_rows, n_columns)``.
 
     Returns
@@ -206,6 +205,8 @@ class SparseJacobianLayout:
     gather_positions : ndarray of int
         For each structural nonzero in CSC order, the column of the compressed Jacobian that holds its value: its row
         in forward mode, its column in reverse mode.
+    colors : ndarray of int
+        Color of each column in forward mode, of each row in reverse mode.
     """
 
     shape: tuple[int, int]
@@ -214,10 +215,15 @@ class SparseJacobianLayout:
     indptr: np.ndarray
     gather_colors: np.ndarray
     gather_positions: np.ndarray
+    colors: np.ndarray
 
     @classmethod
     def from_pattern(
-        cls, pattern: np.ndarray, colors: np.ndarray, *, mode: Literal["forward", "reverse"]
+        cls,
+        pattern: np.ndarray | sp.sparray,
+        colors: np.ndarray,
+        *,
+        mode: Literal["forward", "reverse"],
     ) -> "SparseJacobianLayout":
         """Build the layout from the sparsity pattern and the column colors (forward) or row colors (reverse)."""
         csc_pattern = sp.csc_matrix(pattern)
@@ -235,6 +241,13 @@ class SparseJacobianLayout:
             indptr=csc_pattern.indptr,
             gather_colors=gather_colors,
             gather_positions=gather_positions,
+            colors=colors,
+        )
+
+    def seeds(self) -> np.ndarray:
+        """Return the indicator vector of each color as the rows of a matrix, the seeds of the compressed Jacobian."""
+        return (self.colors[None, :] == np.arange(self.colors.max(initial=-1) + 1)[:, None]).astype(
+            np.float64
         )
 
     def assemble(self, compressed: np.ndarray) -> sp.csc_matrix:
@@ -246,13 +259,13 @@ class SparseJacobianLayout:
 def compressed_jacobian(
     system: pt.TensorVariable,
     variables: list[pt.TensorVariable],
-    parameters: list[pt.TensorVariable],
-) -> tuple[pt.TensorVariable, SparseJacobianLayout]:
+    *,
+    mode: Literal["forward", "reverse"],
+) -> tuple[pt.TensorVariable, pt.TensorVariable]:
     """
-    Build the compressed Jacobian of ``system`` with respect to ``variables`` with the fewer of column or row colors.
+    Build the compressed Jacobian of ``system`` with respect to ``variables`` for any coloring in direction ``mode``.
 
-    With no more column colors than row colors, the Jacobian is compressed in forward mode, one pushforward per column
-    color. Otherwise it is compressed in reverse mode, one pullback per row color.
+    The seeds are an input, so one graph serves every sparsity pattern compressed in the same direction.
 
     Parameters
     ----------
@@ -260,54 +273,33 @@ def compressed_jacobian(
         Flat vector of model residuals.
     variables : list of TensorVariable
         Variables to differentiate with respect to.
-    parameters : list of TensorVariable
-        Parameters of the system, needed to evaluate its sparsity pattern.
+    mode : {"forward", "reverse"}
+        Compress with one pushforward per column color, or one pullback per row color.
 
     Returns
     -------
     compressed : TensorVariable
-        In forward mode, a graph of shape ``(n_colors, n_rows)`` whose row ``c`` is the Jacobian times the indicator of
-        column color ``c``. In reverse mode, a graph of shape ``(n_colors, n_columns)`` whose row ``c`` is the indicator
-        of row color ``c`` times the Jacobian.
-    layout : SparseJacobianLayout
-        Map from ``compressed`` to the CSC Jacobian.
+        In forward mode, a graph of shape ``(n_colors, n_rows)`` whose row ``c`` is the Jacobian times row ``c`` of
+        ``seeds``. In reverse mode, a graph of shape ``(n_colors, n_columns)`` whose row ``c`` is row ``c`` of
+        ``seeds`` times the Jacobian.
+    seeds : TensorVariable
+        Matrix input with one row per color, such as :meth:`SparseJacobianLayout.seeds`.
     """
     shapes = [variable.type.shape for variable in variables]
     n_variables = sum(int(np.prod(shape)) for shape in shapes)
 
-    pattern_function = compile_with_packed_inputs(
-        inputs=[("x", variables), ("theta", parameters)],
-        outputs=jacobian_sparsity_vjp(system, variables),
-        on_unused_input="ignore",
-    )
-    n_parameters = sum(int(np.prod(parameter.type.shape)) for parameter in parameters)
-    pattern = np.asarray(pattern_function(np.ones(n_variables), np.ones(n_parameters)), dtype=bool)
-    column_colors = color_jacobian_columns(pattern)
-    row_colors = color_jacobian_rows(pattern)
-
-    if column_colors.max(initial=-1) <= row_colors.max(initial=-1):
-        tangent = pt.vector("tangent", shape=(n_variables,))
+    if mode == "forward":
+        tangent = pt.vector("tangent", shape=(n_variables,), dtype=system.dtype)
         [jvp] = pushforward([system], variables, pt.unpack(tangent, packed_shapes=shapes))
-        compressed = vectorize_graph(
-            jvp, replace={tangent: _color_seeds(column_colors, dtype=system.dtype)}
-        )
-        layout = SparseJacobianLayout.from_pattern(pattern, column_colors, mode="forward")
+        seeds = pt.matrix("seeds", shape=(None, n_variables), dtype=system.dtype)
+        compressed = vectorize_graph(jvp, replace={tangent: seeds})
     else:
-        cotangent = pt.vector("cotangent", shape=(pattern.shape[0],))
+        cotangent = pt.vector("cotangent", shape=system.type.shape, dtype=system.dtype)
         vjp = pullback_vector(f=system, wrt=variables, cotangent=cotangent)
-        compressed = vectorize_graph(
-            vjp, replace={cotangent: _color_seeds(row_colors, dtype=system.dtype)}
-        )
-        layout = SparseJacobianLayout.from_pattern(pattern, row_colors, mode="reverse")
+        seeds = pt.matrix("seeds", shape=(None, system.type.shape[0]), dtype=system.dtype)
+        compressed = vectorize_graph(vjp, replace={cotangent: seeds})
 
-    return cast(pt.TensorVariable, compressed), layout
-
-
-def _color_seeds(colors: np.ndarray, dtype: str) -> pt.TensorConstant:
-    """Return the indicator vector of each color as the rows of a constant matrix."""
-    return pt.constant(
-        (colors[None, :] == np.arange(colors.max(initial=-1) + 1)[:, None]).astype(dtype)
-    )
+    return cast(pt.TensorVariable, compressed), seeds
 
 
 def compile_sparse_system_and_jacobian(
@@ -316,7 +308,7 @@ def compile_sparse_system_and_jacobian(
     parameters: list[pt.TensorVariable],
     compressed: pt.TensorVariable,
     layout: SparseJacobianLayout,
-    pins: tuple[pt.TensorVariable, pt.TensorVariable] | None,
+    bound_inputs: Sequence[tuple[pt.TensorVariable, np.ndarray]],
     mode: str | Mode | None = None,
 ) -> Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, sp.csc_matrix]]:
     """
@@ -333,11 +325,9 @@ def compile_sparse_system_and_jacobian(
     compressed : TensorVariable
         Compressed Jacobian from :func:`compressed_jacobian`.
     layout : SparseJacobianLayout
-        Layout of ``compressed`` from :func:`compressed_jacobian`.
-    pins : tuple of TensorVariable, or None
-        Boolean vector, one entry per equation, True where the equation is pinned, and integer vector of the
-        position in ``x`` of the unknown each pinned equation fixes. Each pinned row of the Jacobian is replaced by
-        the indicator of its unknown when the function runs. None leaves every row as ``compressed`` gives it.
+        Where each entry of ``compressed`` goes in the CSC Jacobian.
+    bound_inputs : sequence of (TensorVariable, ndarray)
+        Every other input of the graph, such as the seeds of ``compressed``, with the value it always takes.
     mode : str or Mode, optional
         PyTensor compile mode.
 
@@ -347,16 +337,22 @@ def compile_sparse_system_and_jacobian(
         The fused residual and sparse Jacobian function.
     """
     f_compressed = compile_with_packed_inputs(
-        inputs=[("x", variables), ("theta", parameters)],
-        outputs=[system, compressed, *(pins or [])],
+        inputs=[
+            ("x", variables),
+            ("theta", parameters),
+            *(variable for variable, _ in bound_inputs),
+        ],
+        outputs=[system, compressed],
         mode=mode,
+        on_unused_input="ignore",
     )
+    values = [value for _, value in bound_inputs]
 
     def system_and_sparse_jacobian(
         x: np.ndarray, theta: np.ndarray
     ) -> tuple[np.ndarray, sp.csc_matrix]:
-        residual, compressed_values, *pin_values = f_compressed(x, theta)
-        return np.asarray(residual), _assemble(layout, compressed_values, pin_values)
+        residual, compressed_values = f_compressed(x, theta, *values)
+        return np.asarray(residual), layout.assemble(np.asarray(compressed_values))
 
     return system_and_sparse_jacobian
 
@@ -367,8 +363,8 @@ def compile_sparse_path_tangent(
     parameters: list[pt.TensorVariable],
     compressed: pt.TensorVariable,
     layout: SparseJacobianLayout,
+    bound_inputs: Sequence[tuple[pt.TensorVariable, np.ndarray]],
     linear_solver: LinearSolver,
-    pins: tuple[pt.TensorVariable, pt.TensorVariable] | None,
     mode: str | Mode | None = None,
 ) -> Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]:
     r"""
@@ -388,13 +384,11 @@ def compile_sparse_path_tangent(
     compressed : TensorVariable
         Compressed Jacobian from :func:`compressed_jacobian`.
     layout : SparseJacobianLayout
-        Layout of ``compressed`` from :func:`compressed_jacobian`.
+        Where each entry of ``compressed`` goes in the CSC Jacobian.
+    bound_inputs : sequence of (TensorVariable, ndarray)
+        Every other input of the graph, such as the seeds of ``compressed``, with the value it always takes.
     linear_solver : callable
         Sparse direct solver called as ``linear_solver(A, b)``, such as one from :func:`sparse_linear_solver`.
-    pins : tuple of TensorVariable, or None
-        Boolean vector, one entry per equation, True where the equation is pinned, and integer vector of the
-        position in ``x`` of the unknown each pinned equation fixes. Each pinned row of the Jacobian is replaced by
-        the indicator of its unknown when the function runs. None leaves every row as ``compressed`` gives it.
     mode : str or Mode, optional
         PyTensor compile mode.
 
@@ -411,36 +405,22 @@ def compile_sparse_path_tangent(
     )
 
     f_linearization = compile_with_packed_inputs(
-        inputs=[("x", variables), ("theta", parameters), theta_step],
-        outputs=[system_pushforward, compressed, *(pins or [])],
+        inputs=[
+            ("x", variables),
+            ("theta", parameters),
+            theta_step,
+            *(variable for variable, _ in bound_inputs),
+        ],
+        outputs=[system_pushforward, compressed],
         mode=mode,
+        on_unused_input="ignore",
     )
+    values = [value for _, value in bound_inputs]
 
     def sparse_path_tangent(x: np.ndarray, theta: np.ndarray, theta_step: np.ndarray) -> np.ndarray:
-        b_times_step, compressed_values, *pin_values = f_linearization(x, theta, theta_step)
+        b_times_step, compressed_values = f_linearization(x, theta, theta_step, *values)
         return linear_solver(
-            _assemble(layout, compressed_values, pin_values), -np.asarray(b_times_step)
+            layout.assemble(np.asarray(compressed_values)), -np.asarray(b_times_step)
         )
 
     return sparse_path_tangent
-
-
-def _assemble(
-    layout: SparseJacobianLayout, compressed_values: np.ndarray, pin_values: list[np.ndarray]
-) -> sp.csc_matrix:
-    jacobian = layout.assemble(np.asarray(compressed_values))
-    if not pin_values:
-        return jacobian
-    pinned, unknowns = pin_values
-    return _pin_rows(jacobian, pinned=np.asarray(pinned), unknowns=np.asarray(unknowns))
-
-
-def _pin_rows(
-    jacobian: sp.csc_matrix, *, pinned: np.ndarray, unknowns: np.ndarray
-) -> sp.csc_matrix:
-    """Return ``jacobian`` with each row where ``pinned`` is True replaced by the indicator of its entry in ``unknowns``."""
-    rows = np.flatnonzero(pinned)
-    if not rows.size:
-        return jacobian
-    indicators = sp.csc_matrix((np.ones(rows.size), (rows, unknowns[rows])), shape=jacobian.shape)
-    return sp.csc_matrix(sp.diags((~pinned).astype(jacobian.dtype)) @ jacobian + indicators)

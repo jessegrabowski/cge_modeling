@@ -92,7 +92,10 @@ def residuals_with_one_dense_row(X, y, a, b):
     )
 
 
-def test_reverse_mode_system_and_path_tangent_match_the_dense_ones_for_matrix_and_vector_variables():
+@pytest.mark.parametrize("mode", ["forward", "reverse"])
+def test_compressed_system_and_path_tangent_match_the_dense_ones_for_matrix_and_vector_variables(
+    mode,
+):
     X, a = pt.matrix("X", shape=(3, 4)), pt.matrix("a", shape=(3, 4))
     y, b = pt.vector("y", shape=(5,)), pt.vector("b", shape=(5,))
     system = residuals_with_one_dense_row(X, y, a, b)
@@ -101,10 +104,17 @@ def test_reverse_mode_system_and_path_tangent_match_the_dense_ones_for_matrix_an
         x_flat[:12].reshape((3, 4)), x_flat[12:], theta_flat[:12].reshape((3, 4)), theta_flat[12:]
     )
     x, theta, theta_step = np.random.default_rng(0).uniform(0.5, 1.5, size=(3, 17))
+    dense_jacobian, parameter_jacobian = pytensor.function(
+        [x_flat, theta_flat], pt.jacobian(dense_system, [x_flat, theta_flat])
+    )(x, theta)
+    pattern = dense_jacobian != 0.0
+    colors = color_jacobian_columns(pattern) if mode == "forward" else color_jacobian_rows(pattern)
+    layout = SparseJacobianLayout.from_pattern(pattern, colors, mode=mode)
 
-    compressed, layout = compressed_jacobian(system, [X, y], [a, b])
+    compressed, seeds = compressed_jacobian(system, [X, y], mode=mode)
+    bound_inputs = [(seeds, layout.seeds())]
     residual, jacobian = compile_sparse_system_and_jacobian(
-        system, [X, y], [a, b], compressed=compressed, layout=layout, pins=None
+        system, [X, y], [a, b], compressed=compressed, layout=layout, bound_inputs=bound_inputs
     )(x, theta)
     x_step = compile_sparse_path_tangent(
         system,
@@ -112,14 +122,10 @@ def test_reverse_mode_system_and_path_tangent_match_the_dense_ones_for_matrix_an
         [a, b],
         compressed=compressed,
         layout=layout,
+        bound_inputs=bound_inputs,
         linear_solver=sparse_linear_solver("superlu"),
-        pins=None,
     )(x, theta, theta_step)
-    dense_jacobian, parameter_jacobian = pytensor.function(
-        [x_flat, theta_flat], pt.jacobian(dense_system, [x_flat, theta_flat])
-    )(x, theta)
 
-    assert layout.mode == "reverse"
     np.testing.assert_allclose(
         residual, pytensor.function([x_flat, theta_flat], dense_system)(x, theta)
     )
