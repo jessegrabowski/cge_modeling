@@ -155,6 +155,9 @@ def sparse_linear_solver(sparse_solver: SparseSolver) -> LinearSolver:
     )
 
 
+_UMFPACK_DEFAULT_PRINT_LEVEL = 1
+
+
 class _UmfpackSolver:
     """UMFPACK solve that runs the symbolic factorization again only when a matrix's sparsity pattern changes."""
 
@@ -179,6 +182,9 @@ class _UmfpackSolver:
                     "dl" if csc.indices.dtype == np.int64 else "di"
                 )
                 context.control[self.umfpack.UMFPACK_ORDERING] = self.ordering
+                # scikit-umfpack raises UMFPACK's print level to 3, at which CHOLMOD prints a report for every METIS
+                # ordering. Level 1, UMFPACK's own default, prints nothing.
+                context.control[self.umfpack.UMFPACK_PRL] = _UMFPACK_DEFAULT_PRINT_LEVEL
                 context.symbolic(csc)
                 self.context = context
                 self.indptr, self.indices = csc.indptr.copy(), csc.indices.copy()
