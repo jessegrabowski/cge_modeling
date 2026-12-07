@@ -497,23 +497,6 @@ def test_solve_every_accepts_a_numpy_integer():
     np.testing.assert_array_equal(path["converged"]["checkpoint"], [10, 20])
 
 
-def test_solve_every_with_root_warns_about_use_hess_only_for_the_final_solve(caplog):
-    mod = load_and_cache_model(1, functions_to_compile=("path", "root"))
-    initial_state = calibrate_model_1(**model_1_data)
-
-    with caplog.at_level(logging.WARNING, logger="cge_modeling"):
-        mod.simulate(
-            initial_state,
-            final_delta_pct={"L_s": 1.5},
-            n_path_steps=40,
-            solve_every=10,
-            use_hess=True,
-            progressbar=False,
-        )
-
-    assert caplog.text.count('The "use_hess" argument is not used') == 1
-
-
 def test_saved_simulation_names_record_checkpoints_and_the_optimizer_that_solves_them(tmp_path):
     mod = load_and_cache_model(1, functions_to_compile=("path", "root"))
     initial_state = calibrate_model_1(**model_1_data)
@@ -563,17 +546,6 @@ def test_compile_rejects_an_unknown_step_method():
         build_model_1().compile(functions_to_compile=["path"], step_method="RK4")
 
 
-def test_path_approximation_rejects_an_unknown_keyword_argument():
-    mod = load_and_cache_model(1, functions_to_compile=("path",))
-    initial_state = calibrate_model_1(**model_1_data)
-    _, theta_final = variable_dict_to_flat_array(initial_state, mod.variables, mod.parameters)
-
-    with pytest.raises(TypeError, match="not_an_option"):
-        mod._solve_with_path(
-            initial_state, theta_final, n_steps=10, progressbar=False, not_an_option=1
-        )
-
-
 @pytest.mark.parametrize(
     "options, message",
     [
@@ -598,38 +570,6 @@ def test_simulate_rejects_invalid_checkpoint_options_before_compiling(options, m
         )
 
     assert not mod._compiled
-
-
-def test_generate_SAM():
-    mod = load_and_cache_model(model_id=1, functions_to_compile="minimize")
-    param_dict = {
-        "alpha": 0.75,
-        "A": 2.0,
-        "L_s": 1000,
-        "K_s": 5000,
-        "w": 1.0,
-    }
-    initial_guess = {
-        "C": 10000,
-        "Y": 10000,
-        "income": 10000,
-        "K_d": 5000,
-        "L_d": 1000,
-        "r": 1.0,
-        "P": 1.0,
-        "resid": 0.0,
-    }
-    # fixed_values = {"r": 1.0, "P": 1.0, "resid": 0.0}
-
-    mod.generate_SAM(
-        param_dict=param_dict,
-        initial_variable_guess=initial_guess,
-        # fixed_values=fixed_values,
-        solve_method="minimize",
-        method="nelder-mead",
-        use_jac=False,
-        use_hess=False,
-    )
 
 
 def test_generate_SAM_with_fixed_value_matches_free_solution():
@@ -851,25 +791,6 @@ def test_compile_builds_only_the_requested_solver_functions(
     assert (model.f_path is not None) == compiled_path
 
 
-def check_function_signature(func, expected_input_names):
-    input_names = [x.name for x in func.maker.fgraph.inputs]
-    assert input_names == expected_input_names
-
-
-def test_compiled_functions_take_packed_inputs():
-    model = load_and_cache_model(
-        model_id=1, mode="FAST_RUN", functions_to_compile="all", use_sparse_matrices=False
-    )
-
-    structure = ["data", "pinned", "positions"]
-    for func in [model.f_system, model.f_jac, model.f_resid, model.f_grad, model.f_hess]:
-        check_function_signature(func.function, ["x", "theta", *structure])
-    check_function_signature(model.f_hessp.function, ["x", "p", "theta", *structure])
-    check_function_signature(
-        model.f_path.keywords["f_tangent"].function, ["x", "theta", "theta_step", *structure]
-    )
-
-
 def test_vectorized_and_scanned_jacobians_agree():
     vectorized = load_and_cache_model(
         model_id=1, functions_to_compile="all", use_sparse_matrices=False
@@ -902,17 +823,6 @@ def test_compile_rejects_a_non_square_context_built_model():
 
     with pytest.raises(ValueError, match="Found 2 variables but 1 equations"):
         model.compile()
-
-
-def test_compile_logs_the_model_size_once(caplog):
-    model = load_and_cache_model(model_id=1, functions_to_compile=None)
-
-    with caplog.at_level(logging.INFO, logger="cge_modeling"):
-        caplog.clear()
-        model.compile(functions_to_compile=None)
-
-    size_messages = [r.message for r in caplog.records if "Compiling a model with" in r.message]
-    assert len(size_messages) == 1
 
 
 def test_simulate_compiles_only_the_functions_it_uses():

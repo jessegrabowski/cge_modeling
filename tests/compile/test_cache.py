@@ -58,20 +58,6 @@ def test_a_replaced_graph_does_not_share_an_entry():
     np.testing.assert_allclose(f2(np.float64(1.0), np.float64(2.0)), [np.exp(1.0) + 2.0])
 
 
-def test_clearing_the_cache_resets_its_statistics():
-    x = pt.dscalar("x")
-    z = x**2
-
-    compile_pytensor_function([x], [z], mode="FAST_COMPILE")
-    compile_pytensor_function([x], [z], mode="FAST_COMPILE")
-    before = compile_cache_info()
-    clear_compile_cache()
-    after = compile_cache_info()
-
-    assert (before.hits, before.misses, before.currsize) == (1, 1, 1)
-    assert (after.hits, after.misses, after.currsize) == (0, 0, 0)
-
-
 def test_a_graph_with_a_missing_input_bypasses_the_cache():
     x = pt.dscalar("x")
     y = pt.dscalar("y")

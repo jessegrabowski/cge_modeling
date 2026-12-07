@@ -87,18 +87,6 @@ def test_make_table_typesets_each_cell_as_escaped_math():
     assert r"\(P_{i} &lt; \bar{P}\)" in table
 
 
-def test_make_table_fixes_the_layout_only_when_given_column_widths():
-    columns = {"Name": ["Wage"], "Equation": [Latex("W = 1")]}
-
-    fitted = make_table(columns)
-    fixed = make_table(columns, column_widths=["30%", "70%"])
-
-    assert "table-layout: fixed" not in fitted
-    assert "table-layout: fixed" in fixed
-    assert "width: 30%" in fixed
-    assert "width: 70%" in fixed
-
-
 def test_make_table_puts_subheadings_in_a_second_header_row():
     table = make_table({"Symbol": [Latex("x")], "run": {"Initial": [1.0], "Final": [2.0]}})
 

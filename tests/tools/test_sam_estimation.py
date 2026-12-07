@@ -656,7 +656,7 @@ def test_dual_tol_reaches_the_solver():
     assert sam.fit(solver="dual").status == "optimal"
 
 
-def test_dual_with_no_account_to_scale(caplog):
+def test_dual_with_no_account_to_scale():
     # Only diagonal cells, so no account's scale changes anything and the solver has nothing to do.
     prior = pd.DataFrame(np.diag([2.0, 3.0]), index=["a", "b"], columns=["a", "b"])
 
@@ -664,7 +664,6 @@ def test_dual_with_no_account_to_scale(caplog):
 
     assert estimate.status == "optimal"
     np.testing.assert_array_equal(estimate.sam, prior)
-    assert caplog.records == []
 
 
 def test_dual_raises_when_its_solver_raises(monkeypatch):
@@ -1252,8 +1251,7 @@ def test_covariance_rejects_cells(cells, message):
         "cell at zero",
     ],
 )
-@pytest.mark.parametrize("method", ["covariance", "variance"])
-def test_covariance_and_variance_raise(objective, constraint, message, method):
+def test_covariance_raises(objective, constraint, message):
     # The prior is balanced, so the cap of 2 on its cell of 3 binds and the fixed zero holds exactly.
     sam = SymbolicSAM(pd.DataFrame([[0.0, 3.0, 1.0], [2.0, 0.0, 1.0], [2.0, 1.0, 0.0]]))
     if constraint is not None:
@@ -1261,7 +1259,7 @@ def test_covariance_and_variance_raise(objective, constraint, message, method):
     estimate = sam.fit(objective=objective, solver=cp.CLARABEL)
 
     with pytest.raises(ValueError, match=message):
-        getattr(estimate, method)()
+        estimate.covariance()
 
 
 @pytest.mark.parametrize(

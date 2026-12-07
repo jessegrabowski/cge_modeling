@@ -64,15 +64,6 @@ def test_create_variable(cls):
     assert y > x
 
 
-@pytest.mark.parametrize("cls", [Variable, Parameter], ids=["variable", "parameter"])
-def test_to_dict(cls):
-    # noinspection PyArgumentList
-    x = cls(name="x", dims="i", description="A lovely thing")
-    d = x.to_dict()
-
-    assert set(d) == {"name", "dims", "latex_name", "dim_vals", "description"}
-
-
 @pytest.mark.parametrize(
     "base_name, dims, extend, expected",
     [

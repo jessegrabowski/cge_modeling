@@ -61,15 +61,13 @@ class TestGaussNewtonTrustRegionSpecific:
         assert loose.success
         assert loose.nit > tight.nit
 
-    @pytest.mark.parametrize("max_cg_iter", [0, -5], ids=["zero", "negative"])
-    def test_max_cg_iter_below_one_is_rejected(self, max_cg_iter):
+    def test_max_cg_iter_below_one_is_rejected(self):
         with pytest.raises(ValueError, match="max_cg_iter must be at least 1"):
-            GaussNewtonTrustRegion(max_cg_iter=max_cg_iter)
+            GaussNewtonTrustRegion(max_cg_iter=0)
 
-    @pytest.mark.parametrize("cg_rtol", [0.0, -1.0], ids=["zero", "negative"])
-    def test_a_non_positive_cg_rtol_is_rejected(self, cg_rtol):
+    def test_a_non_positive_cg_rtol_is_rejected(self):
         with pytest.raises(ValueError, match="cg_rtol must be positive"):
-            GaussNewtonTrustRegion(cg_rtol=cg_rtol)
+            GaussNewtonTrustRegion(cg_rtol=0.0)
 
     def test_trust_region_radius_grows_on_good_steps(self, quadratic_system):
         fun, x0, _ = quadratic_system

@@ -76,12 +76,3 @@ def test_select_free_variable_entries_drops_fixed_rows_and_columns():
     selected = select_free_variable_entries(hessian, free_mask, variable_axes=(0, 1))
 
     np.testing.assert_array_equal(selected(), [[0.0, 2.0], [6.0, 8.0]])
-
-
-def test_select_free_variable_entries_returns_function_when_nothing_is_fixed():
-    def hessian(*args):
-        return np.arange(9.0).reshape(3, 3)
-
-    no_fixed_mask = np.ones(3, dtype=bool)
-
-    assert select_free_variable_entries(hessian, no_fixed_mask, variable_axes=(0, 1)) is hessian

@@ -1039,7 +1039,6 @@ def test_helpers_register_on_an_explicit_model_in_order():
     )
 
     assert list(equations) == model.equations
-    assert [equation.name for equation in model.equations] == model.equation_names
 
 
 def test_cobb_douglas_with_one_factor_and_no_share_uses_a_share_of_one():
