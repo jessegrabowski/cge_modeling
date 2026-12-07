@@ -36,7 +36,8 @@ def sparse_linear_solver(sparse_solver: SparseSolver) -> LinearSolver:
     -------
     solve : callable
         ``solve(A, b) -> x`` for a square CSC matrix ``A``. The UMFPACK solve raises ``UmfpackWarning`` on a singular
-        matrix.
+        matrix. It keeps the symbolic factorization of the last sparsity pattern it saw and analyzes again only when a
+        matrix's pattern differs, so the Jacobians of one compiled model, which share a pattern, are analyzed once.
     """
     if sparse_solver == "superlu":
         return superlu_solve
@@ -48,15 +49,46 @@ def sparse_linear_solver(sparse_solver: SparseSolver) -> LinearSolver:
                 "sparse_solver='umfpack' needs the scikit-umfpack package. Install it with "
                 "`conda install -c conda-forge scikit-umfpack`, or use sparse_solver='superlu'."
             ) from None
-
-        def umfpack_solve(matrix: sp.spmatrix, rhs: np.ndarray) -> np.ndarray:
-            # UMFPACK returns finite zeros for a singular matrix and only warns, which callers would take as a step.
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", category=umfpack.UmfpackWarning)
-                return umfpack.spsolve(matrix, rhs)
-
-        return umfpack_solve
+        return _UmfpackSolver(umfpack)
     raise ValueError(f"Unknown sparse_solver {sparse_solver!r}. Use 'superlu' or 'umfpack'.")
+
+
+class _UmfpackSolver:
+    """UMFPACK solve that runs the symbolic factorization again only when a matrix's sparsity pattern changes."""
+
+    def __init__(self, umfpack):
+        self.umfpack = umfpack
+        self.context = None
+        self.indptr: np.ndarray | None = None
+        self.indices: np.ndarray | None = None
+
+    def __call__(self, matrix: sp.spmatrix, rhs: np.ndarray) -> np.ndarray:
+        csc = sp.csc_matrix(matrix, dtype=np.float64)
+        # The matrix may share its index arrays with a SparseJacobianLayout, so it is never sorted in place.
+        if not csc.has_sorted_indices:
+            csc = sp.csc_matrix(csc.sorted_indices())
+
+        # UMFPACK returns finite zeros for a singular matrix and only warns, which callers would take as a step.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", category=self.umfpack.UmfpackWarning)
+            if not self._has_analyzed(csc):
+                context = self.umfpack.UmfpackContext(
+                    "dl" if csc.indices.dtype == np.int64 else "di"
+                )
+                context.symbolic(csc)
+                self.context = context
+                self.indptr, self.indices = csc.indptr.copy(), csc.indices.copy()
+            self.context.numeric(csc)
+            return self.context.solve(
+                self.umfpack.UMFPACK_A, csc, np.asarray(rhs), autoTranspose=True
+            )
+
+    def _has_analyzed(self, csc: sp.csc_matrix) -> bool:
+        return (
+            self.context is not None
+            and np.array_equal(csc.indptr, self.indptr)
+            and np.array_equal(csc.indices, self.indices)
+        )
 
 
 def color_jacobian_columns(pattern: np.ndarray | sp.sparray) -> np.ndarray:

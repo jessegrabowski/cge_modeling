@@ -250,16 +250,21 @@ def test_umfpack_solve_matches_a_dense_solve():
     np.testing.assert_allclose(solution, np.linalg.solve(matrix.toarray(), rhs))
 
 
-def test_umfpack_solves_every_linear_system_of_the_root_and_the_path(monkeypatch):
+def test_umfpack_analyzes_each_pattern_once_and_factorizes_every_linear_system(monkeypatch):
     umfpack = pytest.importorskip("scikits.umfpack")
-    umfpack_spsolve = umfpack.spsolve
-    calls = []
+    calls = {"symbolic": 0, "numeric": 0}
 
-    def counting_spsolve(matrix, rhs):
-        calls.append(matrix.shape)
-        return umfpack_spsolve(matrix, rhs)
+    def counting(name):
+        method = getattr(umfpack.UmfpackContext, name)
 
-    monkeypatch.setattr(umfpack, "spsolve", counting_spsolve)
+        def count(self, matrix):
+            calls[name] += 1
+            return method(self, matrix)
+
+        return count
+
+    for name in calls:
+        monkeypatch.setattr(umfpack.UmfpackContext, name, counting(name))
     model = build_model_1().compile(
         functions_to_compile=["root", "path"],
         step_method="rk4",
@@ -271,7 +276,7 @@ def test_umfpack_solves_every_linear_system_of_the_root_and_the_path(monkeypatch
     root_result = model.simulate(
         initial_state, final_delta_pct={"L_s": 1.2}, use_path_approximation=False, progressbar=False
     )
-    root_calls = len(calls)
+    root_calls = dict(calls)
     model.simulate(
         initial_state,
         final_delta_pct={"L_s": 1.2},
@@ -281,8 +286,28 @@ def test_umfpack_solves_every_linear_system_of_the_root_and_the_path(monkeypatch
     )
 
     assert root_result["optimizer_result"].converged
-    assert root_calls == root_result["optimizer_result"].nit
-    assert len(calls) - root_calls == 4 * 10
+    assert root_calls == {"symbolic": 1, "numeric": root_result["optimizer_result"].nit}
+    assert calls == {"symbolic": 2, "numeric": root_calls["numeric"] + 4 * 10}
+
+
+def test_umfpack_solver_analyzes_again_only_when_the_pattern_changes(monkeypatch):
+    umfpack = pytest.importorskip("scikits.umfpack")
+    symbolic = umfpack.UmfpackContext.symbolic
+    analyzed = []
+
+    def counting_symbolic(self, matrix):
+        analyzed.append(matrix.nnz)
+        return symbolic(self, matrix)
+
+    monkeypatch.setattr(umfpack.UmfpackContext, "symbolic", counting_symbolic)
+    solve = sparse_linear_solver("umfpack")
+    tridiagonal = sp.diags([1.0, 4.0, 1.0], offsets=[-1, 0, 1], shape=(5, 5), format="csc")
+    rhs = np.arange(1.0, 6.0)
+
+    for matrix in (tridiagonal, 2 * tridiagonal, sp.eye(5, format="csc") * 3, tridiagonal):
+        np.testing.assert_allclose(solve(matrix, rhs), np.linalg.solve(matrix.toarray(), rhs))
+
+    assert analyzed == [13, 5, 13]
 
 
 @pytest.mark.parametrize("method", ["lm", "hybr"])
